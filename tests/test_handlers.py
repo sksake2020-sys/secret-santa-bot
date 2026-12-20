@@ -7,7 +7,7 @@ from aiogram.types import Update
 
 from app.config import Settings
 from app.manager import GameManager
-from app.worker import create_dispatcher
+from app.worker import _configure_webhook, create_dispatcher
 
 TOKEN = "123456789:" + "A" * 35
 SETTINGS = Settings(
@@ -202,6 +202,19 @@ async def test_start_shows_welcome_and_menu(upd, bot):
         "m:wish",
         "m:help",
     }
+
+
+async def test_non_production_worker_does_not_touch_webhook(bot):
+    staging = Settings(
+        bot_token=TOKEN,
+        bot_username="test_bot",
+        webhook_url="https://test.example/webhook",
+        webhook_secret="test_webhook_secret",
+        auto_set_webhook=False,
+    )
+    # RecordingBot.__call__ упал бы на любом методе Telegram API.
+    await _configure_webhook(bot, staging)
+    assert bot.sent == [] and bot.edits == [] and bot.callback_answers == []
 
 
 async def test_newgame_dialog_escapes_name_and_creates_game_via_callback(upd, bot):

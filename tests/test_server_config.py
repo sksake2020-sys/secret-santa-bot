@@ -46,6 +46,43 @@ def test_load_settings_from_railway_public_domain():
     assert again.webhook_url == settings.webhook_url
 
 
+def test_auto_webhook_setup_only_in_production_by_default():
+    base = {
+        "BOT_TOKEN": TOKEN,
+        "BOT_USERNAME": "my_santa_bot",
+        "RAILWAY_PUBLIC_DOMAIN": "example.up.railway.app",
+    }
+    assert load_settings(base).auto_set_webhook is True  # вне Railway — включено
+    assert (
+        load_settings({**base, "RAILWAY_ENVIRONMENT_NAME": "production"}).auto_set_webhook
+        is True
+    )
+    assert (
+        load_settings({**base, "RAILWAY_ENVIRONMENT_NAME": "test"}).auto_set_webhook
+        is False
+    )
+    assert (
+        load_settings(
+            {
+                **base,
+                "RAILWAY_ENVIRONMENT_NAME": "test",
+                "AUTO_SET_WEBHOOK": "1",
+            }
+        ).auto_set_webhook
+        is True
+    )
+    assert (
+        load_settings(
+            {
+                **base,
+                "RAILWAY_ENVIRONMENT_NAME": "production",
+                "AUTO_SET_WEBHOOK": "0",
+            }
+        ).auto_set_webhook
+        is False
+    )
+
+
 def test_webhook_host_priority_and_custom_secret():
     settings = load_settings(
         {

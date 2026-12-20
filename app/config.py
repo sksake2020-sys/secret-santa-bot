@@ -22,6 +22,7 @@ class Settings:
     bot_username: str
     webhook_url: str
     webhook_secret: str
+    auto_set_webhook: bool = True
 
 
 def _derive_webhook_secret(bot_token: str) -> str:
@@ -69,9 +70,24 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
             "WEBHOOK_SECRET may contain only A-Z, a-z, 0-9, _ and - (1-256 characters)"
         )
 
+    # В Railway у проекта могут быть окружения production и test с одним и тем же
+    # BOT_TOKEN. Автоматически переустанавливать вебхук должно только production,
+    # иначе тестовый деплой может перехватить обновления Telegram у боевого бота.
+    # Явная переменная AUTO_SET_WEBHOOK=1/0 переопределяет это правило.
+    auto_set_webhook = True
+    environment_name = (env.get("RAILWAY_ENVIRONMENT_NAME") or "").strip().lower()
+    if environment_name and environment_name not in {"production", "prod"}:
+        auto_set_webhook = False
+    override = (env.get("AUTO_SET_WEBHOOK") or "").strip().lower()
+    if override in {"0", "false", "no", "off"}:
+        auto_set_webhook = False
+    elif override in {"1", "true", "yes", "on"}:
+        auto_set_webhook = True
+
     return Settings(
         bot_token=bot_token,
         bot_username=bot_username,
         webhook_url=f"{host}/webhook",
         webhook_secret=webhook_secret,
+        auto_set_webhook=auto_set_webhook,
     )

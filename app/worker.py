@@ -1292,6 +1292,12 @@ def create_dispatcher(bot: Bot, settings: Settings) -> Dispatcher:
 
 
 async def _configure_webhook(bot: Bot, settings: Settings) -> None:
+    if not settings.auto_set_webhook:
+        logger.info(
+            "Webhook setup skipped for this environment "
+            "(auto_set_webhook=False; set AUTO_SET_WEBHOOK=1 to force it)"
+        )
+        return
     delay = 2
     while True:
         try:
