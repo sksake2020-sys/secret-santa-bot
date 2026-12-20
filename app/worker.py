@@ -1,617 +1,1405 @@
 # app/worker.py
-# Aiogram background worker: обрабатывает команды Telegram-бота (HTML + UX)
-# Исправлена работа с сессиями SQLAlchemy, обработка callback'ов, логирование неудачных DM,
-# и устранены DetachedInstanceError и проблемы с датой в fake Message.
+# Telegram-бот на aiogram 3: карточки игр, подтверждения действий,
+# пожелания по играм, безопасная рассылка получателей.
+# Работает в отдельном потоке; Flask кладёт updates в потокобезопасную очередь.
 
 import asyncio
 import logging
 import queue
 import threading
-from datetime import datetime as _dt
-from typing import Optional
+from collections import OrderedDict
+from datetime import datetime
 
-from aiogram import Bot, Dispatcher, types
-from aiogram.contrib.fsm_storage.memory import MemoryStorage
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+)
+from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    BotCommand,
+    CallbackQuery,
+    ErrorEvent,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+    Update,
+)
 
-from app.manager import GameManager
-from app.messages import MESSAGES
-from app.utils import username_is_valid_for_link
-from app.database import SessionLocal
-from app.models import Game, Participant
+from app import messages as msg
+from app.config import Settings
+from app.manager import (
+    MAX_BUDGET_LENGTH,
+    MAX_GAME_NAME,
+    MAX_WISHLIST_LENGTH,
+    GameManager,
+)
+from app.utils import (
+    clip,
+    escape_html,
+    escape_limited,
+    is_game_code,
+    normalize_username,
+    username_is_valid_for_link,
+)
 
 logger = logging.getLogger(__name__)
 
-# Очередь апдейтов, куда webhook кладёт данные
-update_queue = queue.Queue()
+ALLOWED_UPDATES = ["message", "callback_query"]
+MAX_CARD_PARTICIPANTS = 30
+MAX_GAME_BUTTONS = 30
+MAX_DM_FAILURES_SHOWN = 15
 
-# Пользователи, ожидающие ввода названия игры
-pending_new_game = set()
+STATUS_META = {
+    "waiting": ("⏳", "Ждём участников"),
+    "active": ("🎁", "Жеребьёвка проведена"),
+    "finished": ("🏁", "Завершена"),
+}
 
 
-def _safe_message_date_to_int(msg_date) -> int:
-    """Преобразует поле date из message в int timestamp безопасно."""
-    if msg_date is None:
-        return int(_dt.utcnow().timestamp())
-    if isinstance(msg_date, _dt):
-        return int(msg_date.timestamp())
+class NewGameStates(StatesGroup):
+    waiting_name = State()
+    waiting_budget = State()
+
+
+class WishlistStates(StatesGroup):
+    waiting_text = State()
+
+
+# ---------------------------------------------------------------------------
+# Рендеринг сообщений и клавиатур (проверяется тестами)
+# ---------------------------------------------------------------------------
+
+
+def _kb(rows) -> InlineKeyboardMarkup | None:
+    if not rows:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=text, callback_data=data) for text, data in row]
+            for row in rows
+        ]
+    )
+
+
+def main_menu_keyboard() -> InlineKeyboardMarkup:
+    return _kb(
+        [
+            [("🆕 Создать игру", "m:new"), ("📋 Мои игры", "m:games")],
+            [("🎯 Мой получатель", "m:targets"), ("✍️ Пожелания", "m:wish")],
+            [("❓ Помощь", "m:help")],
+        ]
+    )
+
+
+def _invite_url(bot_username: str, code: str) -> str:
+    return f"https://t.me/{bot_username}?start=join_{code}"
+
+
+def _person_html(username, full_name, user_id, *, limit: int = 48) -> str:
+    """Имя участника для HTML-сообщения: ссылка на @username, если он валиден."""
+    uname = normalize_username(str(username)) if username else None
+    full = " ".join(str(full_name or "").split())
+    if username_is_valid_for_link(uname):
+        if full:
+            mention = f"@{uname}"
+            label = full if mention.lower() in full.lower() else f"{full} ({mention})"
+        else:
+            label = f"@{uname}"
+        return f'<a href="https://t.me/{uname}">{escape_limited(label, limit)}</a>'
+    if full:
+        return escape_limited(full, limit)
+    if uname:
+        return escape_limited("@" + uname, limit)
+    return escape_limited(str(user_id), limit)
+
+
+def _date_display(iso: str | None) -> str:
+    if not iso:
+        return "—"
     try:
-        return int(msg_date)
-    except Exception:
-        return int(_dt.utcnow().timestamp())
+        return datetime.fromisoformat(str(iso)).strftime("%d.%m.%Y")
+    except (TypeError, ValueError):
+        return escape_limited(str(iso), 20)
 
 
-def start_worker(bot_token: str, bot_username: str):
-    """Запускает aiogram worker в отдельном потоке."""
+def _participant_line(index: int, info: dict, participant: dict, name_limit: int = 32) -> str:
+    line = f"{index}. " + _person_html(
+        participant.get("username"),
+        participant.get("full_name"),
+        participant.get("user_id"),
+        limit=name_limit,
+    )
+    if participant.get("user_id") == info.get("creator_id"):
+        line += " 👑"
+    line += " 📝" if participant.get("has_wishlist") else " ❔"
+    return line
 
-    def worker():
-        bot = Bot(token=bot_token, parse_mode="HTML")
-        dp = Dispatcher(bot, storage=MemoryStorage())
 
-        # -------------------- Вспомогательные функции --------------------
+def _is_member(info: dict, user_id: int) -> bool:
+    return any(p.get("user_id") == user_id for p in info.get("participants") or [])
 
-        def main_menu_keyboard(is_admin: bool = False):
-            kb = InlineKeyboardMarkup(row_width=2)
-            kb.add(
-                InlineKeyboardButton("🆕 Создать игру", callback_data="menu_newgame"),
-                InlineKeyboardButton("🎯 Мои получатели", callback_data="menu_mytargets"),
+
+def render_game_card(
+    info: dict,
+    user_id: int,
+    bot_username: str | None = None,
+    *,
+    actions: bool = True,
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Карточка игры: текст + кнопки в зависимости от роли и статуса."""
+    code = str(info.get("id") or "")
+    status = info.get("status") or "finished"
+    icon, status_title = STATUS_META.get(status, STATUS_META["finished"])
+    parts = info.get("participants") or []
+    count = len(parts)
+    wish_count = sum(1 for p in parts if p.get("has_wishlist"))
+
+    lines = [
+        f"<b>🎄 {escape_limited(info.get('name'), MAX_GAME_NAME)}</b>",
+        f"Код: <code>{escape_html(code)}</code>",
+        f"Статус: {icon} {status_title}",
+        f"Создатель: {escape_limited(info.get('creator_name') or info.get('creator_id') or '—', 48)}",
+        f"Бюджет: {escape_limited(info.get('budget') or 'Без ограничений', MAX_BUDGET_LENGTH)}",
+        f"Создана: {_date_display(info.get('created_at'))}",
+        f"Участников: {count} · пожелания заполнили: {wish_count}",
+        "",
+        "<b>Участники:</b>",
+    ]
+    if parts:
+        for index, participant in enumerate(parts[:MAX_CARD_PARTICIPANTS], 1):
+            lines.append(_participant_line(index, info, participant))
+        remaining = count - MAX_CARD_PARTICIPANTS
+        if remaining > 0:
+            lines.append(f"… и ещё {remaining} участников — команда /players {escape_html(code)}")
+        lines.append("")
+        lines.append("👑 — организатор · 📝 — пожелания заполнены · ❔ — пока нет")
+    else:
+        lines.append(msg.NO_PARTICIPANTS)
+
+    is_admin = info.get("creator_id") == user_id
+    is_member = _is_member(info, user_id)
+    note = ""
+    rows: list[list[tuple[str, str]]] = []
+
+    if status == "waiting":
+        if is_admin:
+            note = (
+                "Вы организатор. Проверьте состав и проведите жеребьёвку, когда все будут готовы."
+                if actions
+                else "Ждём участников."
             )
-            kb.add(
-                InlineKeyboardButton("📋 Мои игры", callback_data="menu_mygames"),
-                InlineKeyboardButton("👥 Участники", callback_data="menu_players"),
+        elif is_member:
+            note = (
+                "Ждём остальных участников. Пригласите друзей по ссылке-приглашению."
+                if actions
+                else "Ждём участников."
             )
-            kb.add(
-                InlineKeyboardButton("ℹ️ Статус", callback_data="menu_status"),
-                InlineKeyboardButton("❓ Помощь", callback_data="menu_help"),
-            )
+        elif actions:
+            note = "Нажмите «🎁 Участвовать», чтобы присоединиться."
+        else:
+            note = f"Чтобы присоединиться, отправьте боту /join {escape_html(code)} в личном чате."
+
+        if actions:
             if is_admin:
-                kb.add(
-                    InlineKeyboardButton("🎲 Запустить жеребьёвку", callback_data="menu_startgame"),
-                    InlineKeyboardButton("🏁 Завершить игру", callback_data="menu_finishgame"),
-                )
-            return kb
+                rows = [
+                    [("🎲 Провести жеребьёвку", f"g:start:{code}")],
+                    [
+                        ("📝 Мои пожелания", f"g:wish:{code}"),
+                        ("🗑 Удалить игру", f"g:delete:{code}"),
+                    ],
+                ]
+            elif is_member:
+                rows = [
+                    [
+                        ("📝 Мои пожелания", f"g:wish:{code}"),
+                        ("🚪 Выйти", f"g:leave:{code}"),
+                    ]
+                ]
+            else:
+                rows = [[("🎁 Участвовать", f"g:join:{code}")]]
+    elif status == "active":
+        if is_member:
+            note = (
+                "Жеребьёвка проведена. Получатель доступен по кнопке «🎯 Мой получатель»."
+                if actions
+                else "Жеребьёвка проведена: игра идёт."
+            )
+        else:
+            note = "Жеребьёвка уже проведена — присоединиться нельзя."
+        if actions and is_member:
+            rows = [
+                [
+                    ("🎯 Мой получатель", f"g:target:{code}"),
+                    ("📝 Пожелания", f"g:wish:{code}"),
+                ]
+            ]
+            if is_admin:
+                rows.append([("🏁 Завершить игру", f"g:finish:{code}")])
+    else:
+        note = "Игра завершена. Спасибо всем за участие! 🎄"
 
-        # -------------------- Команды --------------------
+    if note:
+        lines.append("")
+        lines.append(note)
+    return "\n".join(lines), _kb(rows)
 
-        @dp.message_handler(commands=['start'])
-        async def cmd_start(message: types.Message):
-            is_admin = False
-            db = SessionLocal()
+
+def render_games_list(games: list[dict]) -> tuple[str, InlineKeyboardMarkup | None]:
+    text = msg.MY_GAMES_HEADER
+    if len(games) > MAX_GAME_BUTTONS:
+        text += f"\n\nПоказаны первые {MAX_GAME_BUTTONS} из {len(games)} игр."
+    rows = []
+    for game in games[:MAX_GAME_BUTTONS]:
+        icon = STATUS_META.get(game.get("status"), STATUS_META["finished"])[0]
+        label = f"{icon} {clip(game.get('name') or 'Без названия', 40)}"
+        rows.append([(label, f"g:card:{game['id']}")])
+    return text, _kb(rows)
+
+
+def render_wishlist_choices(games: list[dict]) -> tuple[str, InlineKeyboardMarkup | None]:
+    rows = []
+    for game in games[:MAX_GAME_BUTTONS]:
+        icon = STATUS_META.get(game.get("status"), STATUS_META["finished"])[0]
+        label = f"{icon} {clip(game.get('name') or 'Без названия', 40)}"
+        rows.append([(label, f"g:wish:{game['id']}")])
+    return msg.WISHLIST_CHOOSE, _kb(rows)
+
+
+def render_target_message(game_name: str, target: dict | None) -> str:
+    if not target:
+        return msg.TARGET_MISSING
+    who = _person_html(
+        target.get("username"),
+        target.get("full_name"),
+        target.get("user_id"),
+        limit=80,
+    )
+    raw_wishlist = target.get("wishlist")
+    if raw_wishlist and str(raw_wishlist).strip():
+        wishlist_html = escape_limited(str(raw_wishlist).strip(), 2800)
+    else:
+        wishlist_html = (
+            "Пожелания пока не указаны — загляните сюда позже, "
+            "возможно, получатель их уже заполнил."
+        )
+    return (
+        f"<b>🎁 Ваш получатель в игре «{escape_limited(game_name, MAX_GAME_NAME)}»</b>\n\n"
+        f"<b>Кому дарить:</b> {who}\n\n"
+        f"<b>Пожелания:</b>\n{wishlist_html}\n\n"
+        "<i>Пожелания можно менять до конца игры — просто откройте «🎯 Мой получатель» ещё раз.</i>"
+    )
+
+
+def render_participants(info: dict, limit: int = MAX_CARD_PARTICIPANTS) -> str:
+    parts = info.get("participants") or []
+    icon, status_title = STATUS_META.get(info.get("status"), STATUS_META["finished"])
+    header = (
+        f"<b>👥 Участники игры «{escape_limited(info.get('name'), MAX_GAME_NAME)}»</b>\n"
+        f"Статус: {icon} {status_title}\n\n"
+    )
+    if not parts:
+        return header + msg.NO_PARTICIPANTS
+    lines = [_participant_line(i, info, p) for i, p in enumerate(parts[:limit], 1)]
+    text = header + "\n".join(lines)
+    remaining = len(parts) - limit
+    if remaining > 0:
+        text += f"\n\n… и ещё {remaining} участников."
+    text += "\n\n👑 — организатор · 📝 — пожелания заполнены · ❔ — пока нет."
+    return text
+
+
+def _full_name(user) -> str:
+    full = " ".join(filter(None, [getattr(user, "first_name", None), getattr(user, "last_name", None)])).strip()
+    return full or getattr(user, "username", None) or str(user.id)
+
+
+def _dm_failure_reason(exc: Exception) -> str:
+    if isinstance(exc, TelegramForbiddenError):
+        return "бот не может написать первым — нужно нажать /start в личном чате"
+    if isinstance(exc, TelegramRetryAfter):
+        return "Telegram просит повторить позже"
+    if isinstance(exc, TelegramBadRequest):
+        return "Telegram отклонил отправку сообщения"
+    return "временная ошибка отправки"
+
+
+def _bot_commands() -> list[BotCommand]:
+    return [
+        BotCommand(command="start", description="Открыть меню"),
+        BotCommand(command="newgame", description="Создать новую игру"),
+        BotCommand(command="mygames", description="Мои игры"),
+        BotCommand(command="join", description="Присоединиться по коду"),
+        BotCommand(command="gameinfo", description="Информация об игре"),
+        BotCommand(command="players", description="Участники игры"),
+        BotCommand(command="wish", description="Пожелания к подарку"),
+        BotCommand(command="mytargets", description="Мой получатель"),
+        BotCommand(command="startgame", description="Провести жеребьёвку"),
+        BotCommand(command="finishgame", description="Завершить игру"),
+        BotCommand(command="leave", description="Выйти из игры"),
+        BotCommand(command="help", description="Помощь"),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Обработчики Telegram
+# ---------------------------------------------------------------------------
+
+
+def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
+    bot_username = settings.bot_username
+    private_link = f"https://t.me/{bot_username}"
+
+    def private_only_text() -> str:
+        return msg.PRIVATE_ONLY.format(
+            link=f'<a href="{private_link}">@{escape_html(bot_username)}</a>'
+        )
+
+    async def _edit_or_send(target: Message, text: str, markup) -> None:
+        try:
+            await target.edit_text(text, reply_markup=markup)
+            return
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc):
+                return
+            logger.info("edit_text failed (%s), sending a new message", type(exc).__name__)
+        except Exception as exc:
+            logger.warning("edit_text failed (%s), sending a new message", type(exc).__name__)
+        try:
+            await target.answer(text, reply_markup=markup)
+        except Exception:
+            logger.exception("Could not send replacement message")
+
+    # ---------------- вспомогательные сценарии ----------------
+
+    async def _send_games_list(target: Message, uid: int) -> None:
+        games = GameManager.get_my_games(uid)
+        if not games:
+            await target.answer(msg.GAMES_EMPTY)
+            return
+        text, markup = render_games_list(games)
+        await target.answer(text, reply_markup=markup)
+
+    async def _send_targets(target: Message, uid: int, game_id: str | None = None) -> None:
+        results = GameManager.get_my_targets(uid)
+        if game_id is not None:
+            code = game_id.strip().upper()
+            results = [r for r in results if r["game_id"] == code]
+        if not results:
+            await target.answer(msg.TARGET_FOR_GAME_EMPTY if game_id else msg.TARGETS_EMPTY)
+            return
+        for row in results:
+            if not row.get("target_id"):
+                await target.answer(msg.TARGET_MISSING)
+                continue
+            target_data = {
+                "user_id": row["target_id"],
+                "username": row.get("target_username"),
+                "full_name": row.get("target_full_name"),
+                "wishlist": row.get("target_wishlist"),
+            }
+            await target.answer(render_target_message(row["game_name"], target_data))
+
+    async def _prompt_wishlist(target: Message, state: FSMContext, info: dict) -> None:
+        await state.clear()
+        await state.set_state(WishlistStates.waiting_text)
+        await state.update_data(game_id=info["id"])
+        await target.answer(
+            msg.WISHLIST_PROMPT.format(name=escape_limited(info.get("name"), MAX_GAME_NAME)),
+            reply_markup=_kb([[("❌ Отмена", "cancel")]]),
+        )
+
+    async def _show_wishlist_choices(target: Message, state: FSMContext, uid: int) -> None:
+        games = [
+            g
+            for g in GameManager.get_my_games(uid)
+            if g["status"] in ("waiting", "active")
+        ]
+        if not games:
+            await target.answer(msg.WISHLIST_NO_GAMES)
+            return
+        if len(games) == 1:
+            info = GameManager.get_game_info(games[0]["id"])
+            if not info:
+                await target.answer(msg.GAME_NOT_FOUND)
+                return
+            await _prompt_wishlist(target, state, info)
+            return
+        text, markup = render_wishlist_choices(games)
+        await target.answer(text, reply_markup=markup)
+
+    async def _save_wishlist(target: Message, uid: int, code: str, name: str, wish: str) -> None:
+        ok, result = GameManager.set_wishlist(code, uid, wish)
+        if ok:
+            await target.answer(
+                msg.WISHLIST_SAVED.format(name=escape_limited(name, MAX_GAME_NAME))
+            )
+        else:
+            await target.answer(result)
+
+    async def _finish_newgame(target: Message, user, state: FSMContext, budget: str | None) -> None:
+        data = await state.get_data()
+        name = (data.get("name") or "").strip()
+        await state.clear()
+        # user передаётся отдельно: у callback.message.from_user — это сам бот.
+        try:
+            game = GameManager.create_game(
+                user.id,
+                _full_name(user),
+                name,
+                normalize_username(user.username),
+                budget,
+            )
+        except Exception:
+            logger.exception("Failed to create game")
+            await target.answer(msg.CREATE_GAME_ERROR)
+            return
+        url = _invite_url(bot_username, game["id"])
+        invite_html = f'<a href="{url}">{escape_html(url)}</a>'
+        text = msg.GAME_CREATED.format(
+            name=escape_limited(game["name"], MAX_GAME_NAME),
+            code=escape_html(game["id"]),
+            budget=escape_limited(game["budget"], MAX_BUDGET_LENGTH),
+            invite_link=invite_html,
+        )
+        await target.answer(
+            text,
+            reply_markup=_kb([[("📋 Открыть карточку", f"g:card:{game['id']}")]]),
+        )
+
+    async def _handle_wish_command(target: Message, state: FSMContext, uid: int) -> None:
+        raw = target.text or ""
+        parts = raw.split(maxsplit=2)
+        arg = parts[1] if len(parts) > 1 else None
+        rest = raw[len(parts[0]):].strip() if parts else ""
+
+        if arg and is_game_code(arg):
+            code = arg.upper()
+            info = GameManager.get_game_info(code)
+            if info is not None or len(parts) > 2:
+                if not info:
+                    await target.answer(msg.GAME_NOT_FOUND)
+                    return
+                if info["status"] == "finished":
+                    await target.answer(msg.WISHLIST_GAME_FINISHED)
+                    return
+                if not _is_member(info, uid):
+                    await target.answer(msg.NOT_IN_GAME)
+                    return
+                wish = parts[2].strip() if len(parts) > 2 else ""
+                if wish:
+                    await _save_wishlist(target, uid, code, info["name"], wish)
+                    return
+                await _prompt_wishlist(target, state, info)
+                return
+
+        games = [
+            g
+            for g in GameManager.get_my_games(uid)
+            if g["status"] in ("waiting", "active")
+        ]
+        if not games:
+            await target.answer(msg.WISHLIST_NO_GAMES)
+            return
+        if len(games) == 1:
+            if rest:
+                info = GameManager.get_game_info(games[0]["id"])
+                name = info["name"] if info else games[0]["name"]
+                await _save_wishlist(target, uid, games[0]["id"], name, rest)
+                return
+            info = GameManager.get_game_info(games[0]["id"])
+            if not info:
+                await target.answer(msg.GAME_NOT_FOUND)
+                return
+            await _prompt_wishlist(target, state, info)
+            return
+
+        text, markup = render_wishlist_choices(games)
+        if rest:
+            text = (
+                "✍️ У вас несколько активных игр. Выберите игру кнопкой ниже, "
+                "а затем отправьте пожелания ещё раз.\n\n" + text
+            )
+        await target.answer(text, reply_markup=markup)
+
+    def _start_confirmation(info: dict, uid: int) -> tuple[str, InlineKeyboardMarkup | None]:
+        code = info["id"]
+        back = _kb([[("⬅️ К игре", f"g:card:{code}")]])
+        if info["creator_id"] != uid:
+            return msg.START_NOT_ADMIN, back
+        if info["status"] == "active":
+            return msg.START_ALREADY, back
+        if info["status"] == "finished":
+            return msg.ALREADY_FINISHED, back
+        count = len(info.get("participants") or [])
+        if count < 2:
+            return (
+                msg.START_NEED_MORE.format(
+                    name=escape_limited(info["name"], MAX_GAME_NAME), count=count
+                ),
+                back,
+            )
+        return (
+            msg.START_CONFIRM.format(
+                name=escape_limited(info["name"], MAX_GAME_NAME), count=count
+            ),
+            _kb(
+                [
+                    [("🎲 Да, распределить", f"g:start_yes:{code}")],
+                    [("⬅️ К игре", f"g:card:{code}")],
+                ]
+            ),
+        )
+
+    def _finish_confirmation(info: dict, uid: int) -> tuple[str, InlineKeyboardMarkup | None]:
+        code = info["id"]
+        back = _kb([[("⬅️ К игре", f"g:card:{code}")]])
+        if info["creator_id"] != uid:
+            return msg.FINISH_NOT_ADMIN, back
+        if info["status"] == "finished":
+            return msg.ALREADY_FINISHED, back
+        if info["status"] == "waiting":
+            return msg.FINISH_NOT_STARTED, back
+        return (
+            msg.FINISH_CONFIRM.format(name=escape_limited(info["name"], MAX_GAME_NAME)),
+            _kb(
+                [
+                    [("🏁 Да, завершить", f"g:finish_yes:{code}")],
+                    [("⬅️ К игре", f"g:card:{code}")],
+                ]
+            ),
+        )
+
+    def _delete_confirmation(info: dict, uid: int) -> tuple[str, InlineKeyboardMarkup | None]:
+        code = info["id"]
+        back = _kb([[("⬅️ К игре", f"g:card:{code}")]])
+        if info["creator_id"] != uid:
+            return "👑 Только создатель может удалить игру.", back
+        if info["status"] == "finished":
+            return "🏁 Завершённую игру удалить нельзя.", back
+        if info["status"] == "active":
+            return "⏳ Нельзя удалить игру после начала жеребьёвки. Сначала завершите её.", back
+        count = len(info.get("participants") or [])
+        return (
+            msg.DELETE_CONFIRM.format(
+                name=escape_limited(info["name"], MAX_GAME_NAME), count=count
+            ),
+            _kb(
+                [
+                    [("🗑 Да, удалить", f"g:delete_yes:{code}")],
+                    [("⬅️ К игре", f"g:card:{code}")],
+                ]
+            ),
+        )
+
+    async def _send_start_confirmation(target: Message, uid: int, code: str) -> None:
+        info = GameManager.get_game_info(code)
+        if not info:
+            await target.answer(msg.GAME_NOT_FOUND)
+            return
+        text, markup = _start_confirmation(info, uid)
+        await target.answer(text, reply_markup=markup)
+
+    async def _send_finish_confirmation(target: Message, uid: int, code: str) -> None:
+        info = GameManager.get_game_info(code)
+        if not info:
+            await target.answer(msg.GAME_NOT_FOUND)
+            return
+        text, markup = _finish_confirmation(info, uid)
+        await target.answer(text, reply_markup=markup)
+
+    async def _do_start_game(target: Message, uid: int, code: str) -> None:
+        ok, result = GameManager.start_game(code, uid)
+        if not ok:
+            await _edit_or_send(
+                target, result, _kb([[("⬅️ К игре", f"g:card:{code}")]])
+            )
+            return
+
+        info = GameManager.get_game_info(code)
+        if not info:
+            await _edit_or_send(target, msg.ERROR_GENERIC, None)
+            return
+
+        name = info["name"]
+        count = len(info.get("participants") or [])
+        assignments = GameManager.get_game_assignments(code)
+        failures: list[tuple[dict, str]] = []
+        sent = 0
+
+        for assignment in assignments:
+            notification = render_target_message(name, assignment["target"])
             try:
-                is_admin = db.query(Game).filter(
-                    Game.admin_id == message.from_user.id,
-                    Game.is_active == True
-                ).count() > 0
-            finally:
-                db.close()
-
-            args = message.get_args()
-            if args and args.startswith("join_"):
-                code = args.replace("join_", "").upper()
-                tg_username = (message.from_user.username or "").strip() or None
-                full_name = " ".join(filter(None, [message.from_user.first_name, message.from_user.last_name])).strip() or tg_username or str(message.from_user.id)
-
-                ok, res = GameManager.join_game(
+                await bot.send_message(chat_id=assignment["giver_id"], text=notification)
+                sent += 1
+            except TelegramRetryAfter as exc:
+                try:
+                    await asyncio.sleep(min(exc.retry_after, 30))
+                    await bot.send_message(chat_id=assignment["giver_id"], text=notification)
+                    sent += 1
+                except Exception as retry_exc:
+                    logger.warning(
+                        "DM retry failed: game=%s user=%s error=%s",
+                        code,
+                        assignment["giver_id"],
+                        type(retry_exc).__name__,
+                    )
+                    failures.append((assignment, _dm_failure_reason(retry_exc)))
+            except Exception as exc:
+                logger.warning(
+                    "DM failed: game=%s user=%s error=%s",
                     code,
-                    message.from_user.id,
-                    tg_username,
-                    full_name
+                    assignment["giver_id"],
+                    type(exc).__name__,
                 )
-                if ok:
-                    await bot.send_message(
-                        message.chat.id,
-                        MESSAGES["joined_game"],
-                        reply_markup=main_menu_keyboard(is_admin=is_admin)
-                    )
-                else:
-                    await bot.send_message(message.chat.id, res, reply_markup=main_menu_keyboard(is_admin=is_admin))
-                return
+                failures.append((assignment, _dm_failure_reason(exc)))
 
-            await bot.send_message(
-                message.chat.id,
-                MESSAGES["start_welcome"],
-                reply_markup=main_menu_keyboard(is_admin=is_admin)
-            )
-
-        @dp.message_handler(commands=['help'])
-        async def cmd_help(message: types.Message):
-            await bot.send_message(message.chat.id, MESSAGES["help"])
-
-        @dp.message_handler(commands=['newgame'])
-        async def cmd_newgame(message: types.Message):
-            uid = message.from_user.id
-            pending_new_game.add(uid)
-            await bot.send_message(message.chat.id, MESSAGES["newgame_prompt"])
-
-        @dp.message_handler(commands=['join'])
-        async def cmd_join(message: types.Message):
-            parts = message.text.strip().split()
-            if len(parts) < 2:
-                await bot.send_message(message.chat.id, "❌ Укажите код: <b>/join ABC123XY</b>")
-                return
-
-            code = parts[1].upper()
-            tg_username = (message.from_user.username or "").strip() or None
-            full_name = " ".join(filter(None, [message.from_user.first_name, message.from_user.last_name])).strip() or tg_username or str(message.from_user.id)
-
-            ok, res = GameManager.join_game(
-                code,
-                message.from_user.id,
-                tg_username,
-                full_name
-            )
-            await bot.send_message(message.chat.id, res)
-
-        @dp.message_handler(commands=['startgame'])
-        async def cmd_startgame(message: types.Message):
-            db = SessionLocal()
-            try:
-                game = db.query(Game).filter(
-                    Game.admin_id == message.from_user.id,
-                    Game.is_started == False,
-                    Game.is_active == True
-                ).order_by(Game.created_at.desc()).first()
-
-                if not game:
-                    await bot.send_message(message.chat.id, "❌ У вас нет игр, которые можно запустить.")
-                    return
-
-                # Сохраняем простые значения, чтобы не обращаться к detached-объекту позже
-                game_id = game.id
-                game_name = game.name
-
-                ok, res = GameManager.start_game(game_id, message.from_user.id)
-                await bot.send_message(message.chat.id, res)
-
-                if ok:
-                    await bot.send_message(message.chat.id, MESSAGES["game_started"])
-
-                    # Открываем новую сессию для рассылки — не используем старый объект game
-                    db2 = SessionLocal()
-                    failed = []
-                    try:
-                        participants = db2.query(Participant).filter(
-                            Participant.game_id == game_id
-                        ).all()
-
-                        for p in participants:
-                            # проверяем, что user_id — int
-                            try:
-                                uid = int(p.user_id)
-                            except Exception:
-                                logger.warning("Invalid user_id type for participant id=%s user_id=%s", getattr(p, "id", None), p.user_id)
-                                failed.append((p.user_id, "invalid user_id"))
-                                continue
-
-                            if not p.target_id:
-                                # если нет target_id — пропускаем
-                                failed.append((uid, "no target assigned"))
-                                continue
-
-                            target = db2.query(Participant).filter(
-                                Participant.game_id == game_id,
-                                Participant.user_id == p.target_id
-                            ).first()
-
-                            if not target:
-                                failed.append((uid, "target not found"))
-                                continue
-
-                            wishlist = target.wishlist or "Пожелания не указаны"
-                            display = target.username or target.full_name or str(target.user_id)
-
-                            try:
-                                await bot.send_message(
-                                    uid,
-                                    MESSAGES["startgame_notify"].format(
-                                        game_name=game_name,
-                                        display=display,
-                                        wishlist=wishlist
-                                    )
-                                )
-                                logger.info("notify_sent: game=%s to=%s receiver=%s", game_id, uid, target.user_id)
-                            except Exception as e:
-                                logger.exception("Failed to send DM to %s: %s", uid, e)
-                                failed.append((uid, str(e)))
-                    finally:
-                        db2.close()
-
-                    # Если были неудачные отправки — уведомляем создателя в чате
-                    if failed:
-                        text_lines = ["<b>⚠️ Некоторым участникам не удалось отправить личные сообщения:</b>"]
-                        for uid, reason in failed:
-                            text_lines.append(f"- {uid}: {reason}")
-                        await bot.send_message(message.chat.id, "\n".join(text_lines))
-
-            finally:
-                db.close()
-
-        @dp.message_handler(commands=['finishgame'])
-        async def cmd_finishgame(message: types.Message):
-            db = SessionLocal()
-            try:
-                game = db.query(Game).filter(
-                    Game.admin_id == message.from_user.id,
-                    Game.is_active == True
-                ).order_by(Game.created_at.desc()).first()
-
-                if not game:
-                    await bot.send_message(message.chat.id, "❌ У вас нет активных игр.")
-                    return
-
-                ok, res = GameManager.finish_game(game.id, message.from_user.id)
-                await bot.send_message(message.chat.id, res)
-
-                if ok:
-                    participants = db.query(Participant).filter(
-                        Participant.game_id == game.id
-                    ).all()
-
-                    for p in participants:
-                        try:
-                            await bot.send_message(
-                                p.user_id,
-                                MESSAGES["finishgame"].format(name=game.name)
-                            )
-                        except Exception:
-                            pass
-
-            finally:
-                db.close()
-
-        @dp.message_handler(commands=['wish'])
-        async def cmd_wish(message: types.Message):
-            text = message.text.strip()
-            wishlist = text[6:].strip() if len(text) > 6 else ""
-
-            if not wishlist:
-                await bot.send_message(message.chat.id, "📝 Укажите пожелания: <b>/wish Хочу книгу</b>")
-                return
-
-            ok, res = GameManager.set_wishlist(message.from_user.id, wishlist)
-            await bot.send_message(message.chat.id, res)
-
-        @dp.message_handler(commands=['mytargets', 'mytarget'])
-        async def cmd_mytargets(message: types.Message):
-            results = GameManager.get_my_targets(message.from_user.id)
-
-            if not results:
-                await bot.send_message(message.chat.id, "📭 У вас пока нет активных назначений.")
-                return
-
+        summary = msg.START_DONE.format(
+            name=escape_limited(name, MAX_GAME_NAME), count=count, sent=sent
+        )
+        await _edit_or_send(
+            target, summary, _kb([[("📋 Карточка игры", f"g:card:{code}")]])
+        )
+        if failures:
             lines = []
-            for r in results:
-                if not r.get("target_id"):
-                    lines.append(
-                        f"<b>Игра:</b> {r['game_name']} — получатель: ❌ не назначен"
-                    )
-                    continue
+            for assignment, reason in failures[:MAX_DM_FAILURES_SHOWN]:
+                who = _person_html(
+                    assignment.get("giver_username"),
+                    assignment.get("giver_full_name"),
+                    assignment["giver_id"],
+                    limit=48,
+                )
+                lines.append(f"• {who} — {reason}")
+            hidden = len(failures) - MAX_DM_FAILURES_SHOWN
+            if hidden > 0:
+                lines.append(f"… и ещё {hidden} участников.")
+            await target.answer(msg.START_DM_FAILED.format(failures="\n".join(lines)))
 
-                display = r.get("target_username") or r.get("target_full_name") or str(r["target_id"])
-                wishlist = r.get("target_wishlist") or "Пожелания не указаны"
-
-                if username_is_valid_for_link(r.get("target_username")):
-                    lines.append(
-                        f"<b>Игра:</b> {r['game_name']}\n"
-                        f"<b>Получатель:</b> <a href=\"https://t.me/{r['target_username']}\">{display}</a>\n"
-                        f"<b>Пожелания:</b> {wishlist}"
-                    )
-                else:
-                    lines.append(
-                        f"<b>Игра:</b> {r['game_name']}\n"
-                        f"<b>Получатель:</b> {display}\n"
-                        f"<b>Пожелания:</b> {wishlist}"
-                    )
-
-            await bot.send_message(message.chat.id, "\n\n".join(lines))
-
-        @dp.message_handler(commands=['mygames'])
-        async def cmd_mygames(message: types.Message):
-            db = SessionLocal()
+    async def _do_finish_game(target: Message, uid: int, info: dict, code: str) -> None:
+        ok, result = GameManager.finish_game(code, uid)
+        if not ok:
+            await _edit_or_send(
+                target, result, _kb([[("⬅️ К игре", f"g:card:{code}")]])
+            )
+            return
+        name = info["name"]
+        await _edit_or_send(
+            target, msg.FINISH_DONE.format(name=escape_limited(name, MAX_GAME_NAME)), None
+        )
+        notify_text = msg.FINISH_NOTIFY.format(name=escape_limited(name, MAX_GAME_NAME))
+        for participant in info.get("participants") or []:
+            if participant["user_id"] == uid:
+                continue
             try:
-                parts = db.query(Participant).filter(
-                    Participant.user_id == message.from_user.id
-                ).all()
+                await bot.send_message(chat_id=participant["user_id"], text=notify_text)
+            except Exception as exc:
+                logger.warning(
+                    "Finish notify failed: game=%s user=%s error=%s",
+                    code,
+                    participant["user_id"],
+                    type(exc).__name__,
+                )
 
-                game_ids = {p.game_id for p in parts}
+    # ---------------- команды ----------------
 
-                if not game_ids:
-                    await bot.send_message(message.chat.id, "📭 У вас пока нет игр.")
-                    return
+    @router.message(CommandStart())
+    async def cmd_start(message: Message, command: CommandObject, state: FSMContext) -> None:
+        if message.chat.type != "private":
+            await message.answer(private_only_text())
+            return
+        await state.clear()
+        user = message.from_user
+        uid = user.id
+        payload = (command.args or "").strip()
 
-                lines = []
-                for gid in game_ids:
-                    g = db.query(Game).filter(Game.id == gid).first()
-                    if not g:
-                        continue
-
-                    count = db.query(Participant).filter(
-                        Participant.game_id == gid
-                    ).count()
-
-                    status = (
-                        "Игра началась" if g.is_started else
-                        ("Ожидание" if g.is_active else "Завершена")
-                    )
-
-                    lines.append(
-                        f"• <b>{g.name}</b>\n"
-                        f"  Код: <code>{g.id}</code>\n"
-                        f"  Статус: {status}\n"
-                        f"  Участников: {count}"
-                    )
-
-                await bot.send_message(message.chat.id, "<b>📋 Ваши игры:</b>\n\n" + "\n\n".join(lines))
-
-            finally:
-                db.close()
-
-        @dp.message_handler(commands=['gameinfo'])
-        async def cmd_gameinfo(message: types.Message):
-            parts = message.text.strip().split()
-            if len(parts) < 2:
-                await bot.send_message(message.chat.id, "❌ Укажите код: <b>/gameinfo ABC123XY</b>")
+        if payload.lower().startswith("join_"):
+            code = payload[5:].strip().upper()
+            info = GameManager.get_game_info(code)
+            if not info:
+                await message.answer(msg.GAME_NOT_FOUND)
                 return
+            ok, result = GameManager.join_game(
+                code,
+                uid,
+                normalize_username(user.username),
+                _full_name(user),
+            )
+            if ok:
+                fresh = GameManager.get_game_info(code) or info
+                await message.answer(
+                    msg.JOIN_SUCCESS.format(name=escape_limited(fresh["name"], MAX_GAME_NAME))
+                )
+                text, markup = render_game_card(fresh, uid, bot_username, actions=True)
+                await message.answer(text, reply_markup=markup)
+            else:
+                await message.answer(result)
+                text, markup = render_game_card(info, uid, bot_username, actions=True)
+                await message.answer(text, reply_markup=markup)
+            return
 
-            code = parts[1].upper()
+        await message.answer(msg.WELCOME_TEXT, reply_markup=main_menu_keyboard())
+
+    @router.message(Command("help"))
+    async def cmd_help(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await message.answer(msg.HELP_TEXT)
+
+    @router.message(Command("cancel"))
+    async def cmd_cancel(message: Message, state: FSMContext) -> None:
+        had_state = await state.get_state() is not None
+        await state.clear()
+        await message.answer(msg.CANCEL_DONE if had_state else msg.NOTHING_TO_CANCEL)
+
+    @router.message(Command("newgame"))
+    async def cmd_newgame(message: Message, state: FSMContext) -> None:
+        if message.chat.type != "private":
+            await message.answer(private_only_text())
+            return
+        await state.clear()
+        await state.set_state(NewGameStates.waiting_name)
+        await message.answer(
+            msg.NEWGAME_PROMPT, reply_markup=_kb([[("❌ Отмена", "cancel")]])
+        )
+
+    @router.message(Command("join"))
+    async def cmd_join(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip():
+            await message.answer(msg.JOIN_USAGE)
+            return
+        code = parts[1].strip().upper()
+        user = message.from_user
+        uid = user.id
+        info = GameManager.get_game_info(code)
+        if not info:
+            await message.answer(msg.GAME_NOT_FOUND)
+            return
+        ok, result = GameManager.join_game(
+            code, uid, normalize_username(user.username), _full_name(user)
+        )
+        if ok:
+            await message.answer(
+                msg.JOIN_SUCCESS.format(name=escape_limited(info["name"], MAX_GAME_NAME))
+            )
+        else:
+            await message.answer(result)
+        if message.chat.type == "private":
+            fresh = GameManager.get_game_info(code) or info
+            text, markup = render_game_card(fresh, uid, bot_username, actions=True)
+            await message.answer(text, reply_markup=markup)
+
+    @router.message(Command("leave"))
+    async def cmd_leave(message: Message, state: FSMContext) -> None:
+        if message.chat.type != "private":
+            await message.answer(private_only_text())
+            return
+        await state.clear()
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip():
+            await message.answer(msg.LEAVE_USAGE)
+            return
+        code = parts[1].strip().upper()
+        info = GameManager.get_game_info(code)
+        ok, result = GameManager.leave_game(code, message.from_user.id)
+        if ok:
+            name = info["name"] if info else code
+            await message.answer(
+                msg.LEAVE_DONE.format(name=escape_limited(name, MAX_GAME_NAME))
+            )
+        else:
+            await message.answer(result)
+
+    @router.message(Command("mygames"))
+    async def cmd_mygames(message: Message, state: FSMContext) -> None:
+        if message.chat.type != "private":
+            await message.answer(private_only_text())
+            return
+        await state.clear()
+        await _send_games_list(message, message.from_user.id)
+
+    @router.message(Command("mytargets", "mytarget"))
+    async def cmd_mytargets(message: Message, state: FSMContext) -> None:
+        if message.chat.type != "private":
+            await message.answer(private_only_text())
+            return
+        await state.clear()
+        await _send_targets(message, message.from_user.id)
+
+    @router.message(Command("wish"))
+    async def cmd_wish(message: Message, state: FSMContext) -> None:
+        if message.chat.type != "private":
+            await message.answer(private_only_text())
+            return
+        await state.clear()
+        await _handle_wish_command(message, state, message.from_user.id)
+
+    @router.message(Command("gameinfo"))
+    async def cmd_gameinfo(
+        message: Message, command: CommandObject, state: FSMContext
+    ) -> None:
+        await state.clear()
+        args = (command.args or "").strip().split()
+        if not args:
+            await message.answer(msg.GAMEINFO_USAGE)
+            return
+        code = args[0].upper()
+        info = GameManager.get_game_info(code)
+        if not info:
+            await message.answer(msg.GAME_NOT_FOUND)
+            return
+        actions = message.chat.type == "private"
+        text, markup = render_game_card(
+            info, message.from_user.id, bot_username, actions=actions
+        )
+        await message.answer(text, reply_markup=markup)
+
+    @router.message(Command("players"))
+    async def cmd_players(
+        message: Message, command: CommandObject, state: FSMContext
+    ) -> None:
+        await state.clear()
+        uid = message.from_user.id
+        args = (command.args or "").strip().split()
+        if args:
+            code = args[0].upper()
+        else:
+            games = [
+                g
+                for g in GameManager.get_my_games(uid)
+                if g["status"] in ("waiting", "active")
+            ]
+            if not games:
+                await message.answer(msg.PLAYERS_NO_ACTIVE_GAME)
+                return
+            code = games[0]["id"]
+        info = GameManager.get_game_info(code)
+        if not info:
+            await message.answer(msg.GAME_NOT_FOUND)
+            return
+        await message.answer(render_participants(info))
+
+    @router.message(Command("startgame"))
+    async def cmd_startgame(
+        message: Message, command: CommandObject, state: FSMContext
+    ) -> None:
+        if message.chat.type != "private":
+            await message.answer(private_only_text())
+            return
+        await state.clear()
+        uid = message.from_user.id
+        args = (command.args or "").strip().split()
+        if args:
+            await _send_start_confirmation(message, uid, args[0].upper())
+            return
+        candidates = [
+            g
+            for g in GameManager.get_my_games(uid)
+            if g["is_admin"] and g["status"] == "waiting"
+        ]
+        if not candidates:
+            await message.answer(msg.NO_WAITING_GAMES)
+            return
+        if len(candidates) == 1:
+            await _send_start_confirmation(message, uid, candidates[0]["id"])
+            return
+        markup = _kb(
+            [
+                [(f"🎲 {clip(g['name'], 40)}", f"g:start:{g['id']}")]
+                for g in candidates[:MAX_GAME_BUTTONS]
+            ]
+        )
+        await message.answer(msg.CHOOSE_GAME_START, reply_markup=markup)
+
+    @router.message(Command("finishgame"))
+    async def cmd_finishgame(
+        message: Message, command: CommandObject, state: FSMContext
+    ) -> None:
+        if message.chat.type != "private":
+            await message.answer(private_only_text())
+            return
+        await state.clear()
+        uid = message.from_user.id
+        args = (command.args or "").strip().split()
+        if args:
+            await _send_finish_confirmation(message, uid, args[0].upper())
+            return
+        candidates = [
+            g
+            for g in GameManager.get_my_games(uid)
+            if g["is_admin"] and g["status"] == "active"
+        ]
+        if not candidates:
+            await message.answer(msg.NO_ACTIVE_ADMIN_GAMES)
+            return
+        if len(candidates) == 1:
+            await _send_finish_confirmation(message, uid, candidates[0]["id"])
+            return
+        markup = _kb(
+            [
+                [(f"🏁 {clip(g['name'], 40)}", f"g:finish:{g['id']}")]
+                for g in candidates[:MAX_GAME_BUTTONS]
+            ]
+        )
+        await message.answer(msg.CHOOSE_GAME_FINISH, reply_markup=markup)
+
+    @router.message(Command("status"))
+    async def cmd_status(message: Message, state: FSMContext) -> None:
+        if message.chat.type != "private":
+            await message.answer(private_only_text())
+            return
+        await state.clear()
+        stats = GameManager.get_stats()
+        await message.answer(msg.BOT_STATUS.format(**stats))
+
+    # ---------------- пошаговый ввод (FSM) ----------------
+    # Зарегистрированы после команд: команда во время ввода не станет названием игры.
+
+    @router.message(StateFilter(NewGameStates.waiting_name), F.text)
+    async def on_newgame_name(message: Message, state: FSMContext) -> None:
+        if message.chat.type != "private":
+            return
+        name = (message.text or "").strip()
+        if not name or len(name) > MAX_GAME_NAME:
+            await message.answer(msg.NEWGAME_NAME_INVALID)
+            return
+        await state.update_data(name=name)
+        await state.set_state(NewGameStates.waiting_budget)
+        await message.answer(
+            msg.BUDGET_PROMPT.format(name=escape_limited(name, MAX_GAME_NAME)),
+            reply_markup=_kb(
+                [
+                    [("⏭ Пропустить", "skip_budget")],
+                    [("❌ Отмена", "cancel")],
+                ]
+            ),
+        )
+
+    @router.message(StateFilter(NewGameStates.waiting_budget), F.text)
+    async def on_newgame_budget(message: Message, state: FSMContext) -> None:
+        if message.chat.type != "private":
+            return
+        text = (message.text or "").strip()
+        if text.lower() in {"-", "—", "без ограничений", "пропустить", "нет"}:
+            budget = None
+        else:
+            if len(text) > MAX_BUDGET_LENGTH:
+                await message.answer(msg.BUDGET_INVALID)
+                return
+            budget = text
+        await _finish_newgame(message, message.from_user, state, budget)
+
+    @router.message(StateFilter(WishlistStates.waiting_text), F.text)
+    async def on_wishlist_text(message: Message, state: FSMContext) -> None:
+        if message.chat.type != "private":
+            return
+        text = (message.text or "").strip()
+        if not text:
+            await message.answer(msg.WISHLIST_EMPTY)
+            return
+        if len(text) > MAX_WISHLIST_LENGTH:
+            await message.answer(
+                msg.WISHLIST_TOO_LONG.format(length=len(text), max=MAX_WISHLIST_LENGTH)
+            )
+            return
+        data = await state.get_data()
+        code = data.get("game_id")
+        if not code:
+            await state.clear()
+            await message.answer(msg.ERROR_GENERIC)
+            return
+        info = GameManager.get_game_info(code)
+        if not info or info["status"] == "finished":
+            await state.clear()
+            await message.answer(msg.WISHLIST_GAME_UNAVAILABLE)
+            return
+        ok, result = GameManager.set_wishlist(code, message.from_user.id, text)
+        if ok:
+            await state.clear()
+            await message.answer(
+                msg.WISHLIST_SAVED.format(name=escape_limited(info["name"], MAX_GAME_NAME))
+            )
+        else:
+            await message.answer(result)
+
+    # ---------------- inline-кнопки ----------------
+
+    @router.callback_query(F.data)
+    async def on_callback(callback: CallbackQuery, state: FSMContext) -> None:
+        target = callback.message
+        if not isinstance(target, Message) or target.chat.type != "private":
+            await callback.answer(
+                "🔒 Действия доступны только в личном чате с ботом.", show_alert=True
+            )
+            return
+
+        data = callback.data or ""
+
+        if data == "skip_budget":
+            if await state.get_state() != NewGameStates.waiting_budget.state:
+                await callback.answer(msg.SESSION_EXPIRED, show_alert=True)
+                return
+            await callback.answer()
+            await _finish_newgame(target, callback.from_user, state, None)
+            return
+
+        await callback.answer()
+        user = callback.from_user
+        uid = user.id
+
+        if data == "cancel":
+            had_state = await state.get_state() is not None
+            await state.clear()
+            await _edit_or_send(
+                target, msg.CANCEL_DONE if had_state else msg.NOTHING_TO_CANCEL, None
+            )
+            return
+
+        await state.clear()
+
+        if data.startswith("m:"):
+            action = data[2:]
+            if action == "new":
+                await state.set_state(NewGameStates.waiting_name)
+                await target.answer(
+                    msg.NEWGAME_PROMPT,
+                    reply_markup=_kb([[("❌ Отмена", "cancel")]]),
+                )
+            elif action == "help":
+                await target.answer(msg.HELP_TEXT)
+            elif action == "games":
+                await _send_games_list(target, uid)
+            elif action == "targets":
+                await _send_targets(target, uid)
+            elif action == "wish":
+                await _show_wishlist_choices(target, state, uid)
+            else:
+                await target.answer(msg.STALE_BUTTON)
+            return
+
+        if data.startswith("g:"):
+            parts = data.split(":")
+            if len(parts) != 3:
+                await target.answer(msg.STALE_BUTTON)
+                return
+            _, action, raw_code = parts
+            code = raw_code.upper()
             info = GameManager.get_game_info(code)
 
-            if not info:
-                await bot.send_message(message.chat.id, f"❌ Игра с кодом <code>{code}</code> не найдена")
+            if action == "card":
+                if not info:
+                    await _edit_or_send(target, msg.GAME_NOT_FOUND, None)
+                    return
+                text, markup = render_game_card(info, uid, bot_username, actions=True)
+                await _edit_or_send(target, text, markup)
                 return
 
-            status_map = {
-                "waiting": "Ожидание игроков",
-                "active": "Игра началась",
-                "finished": "Игра завершена"
-            }
-
-            extra = ""
-            if info["participants"]:
-                extra_lines = []
-                for p in info["participants"]:
-                    uname = p.get("username") or p.get("full_name") or str(p.get("user_id"))
-                    mark = "📝" if p.get("has_wishlist") else "❔"
-
-                    if username_is_valid_for_link(p.get("username")):
-                        extra_lines.append(f"- <a href=\"https://t.me/{p.get('username')}\">{uname}</a> {mark}")
-                    else:
-                        extra_lines.append(f"- {uname} {mark}")
-
-                extra = "\n".join(extra_lines)
-
-            await bot.send_message(
-                message.chat.id,
-                MESSAGES["gameinfo"].format(
-                    name=info["name"],
-                    code=info["id"],
-                    creator=info["creator_name"],
-                    status=status_map.get(info["status"], info["status"]),
-                    budget=info["budget"],
-                    created=info["created_at"][:10] if info["created_at"] else "",
-                    count=len(info["participants"]),
-                    extra=extra,
-                    bot=bot_username,
-                )
-            )
-
-        @dp.message_handler(commands=['players'])
-        async def cmd_players(message: types.Message):
-            db = SessionLocal()
-            try:
-                p = db.query(Participant).filter(
-                    Participant.user_id == message.from_user.id
-                ).order_by(Participant.id.desc()).first()
-
-                if not p:
-                    await bot.send_message(message.chat.id, "❌ Вы не участвуете в игре.")
+            if action == "join":
+                if not info:
+                    await target.answer(msg.GAME_NOT_FOUND)
                     return
-
-                g = db.query(Game).filter(Game.id == p.game_id).first()
-                if not g:
-                    await bot.send_message(message.chat.id, "❌ Игра не найдена.")
-                    return
-
-                participants = db.query(Participant).filter(
-                    Participant.game_id == g.id
-                ).all()
-
-                lines = []
-                for i, part in enumerate(participants, 1):
-                    uname = part.username or part.full_name or str(part.user_id)
-                    if username_is_valid_for_link(part.username):
-                        link = f"<a href=\"https://t.me/{part.username}\">{uname}</a>"
-                    else:
-                        link = uname
-
-                    creator_mark = " 👑" if part.user_id == g.admin_id else ""
-                    wishlist_mark = " 📝" if part.wishlist else " ❔"
-
-                    lines.append(f"{i}. {link}{creator_mark}{wishlist_mark}")
-
-                await bot.send_message(
-                    message.chat.id,
-                    MESSAGES["participants_header"].format(name=g.name) + "\n" + "\n".join(lines)
+                ok, result = GameManager.join_game(
+                    code,
+                    uid,
+                    normalize_username(user.username),
+                    _full_name(user),
                 )
-
-            finally:
-                db.close()
-
-        @dp.message_handler(commands=['status'])
-        async def cmd_status(message: types.Message):
-            db = SessionLocal()
-            try:
-                total_games = db.query(Game).count()
-                active_games = db.query(Game).filter(Game.is_started == True).count()
-                waiting_games = db.query(Game).filter(Game.is_started == False, Game.is_active == True).count()
-                finished_games = db.query(Game).filter(Game.is_active == False).count()
-                total_players = db.query(Participant).distinct(Participant.user_id).count()
-
-                await bot.send_message(
-                    message.chat.id,
-                    MESSAGES["status"].format(
-                        total=total_games,
-                        active=active_games,
-                        waiting=waiting_games,
-                        finished=finished_games,
-                        players=total_players,
-                        queue=update_queue.qsize()
+                if not ok:
+                    await target.answer(result)
+                fresh = GameManager.get_game_info(code)
+                if fresh:
+                    text, markup = render_game_card(
+                        fresh, uid, bot_username, actions=True
                     )
-                )
-            finally:
-                db.close()
+                    await _edit_or_send(target, text, markup)
+                elif ok:
+                    await target.answer(result)
+                return
 
-        # -------------------- Callback-кнопки меню --------------------
+            if action == "target":
+                await _send_targets(target, uid, game_id=code)
+                return
 
-        def _make_fake_msg(cq, date_int, text):
-            # В aiogram 2 поле называется "from", поэтому from_user= в конструкторе игнорируется
-            m = types.Message(
-                message_id=cq.message.message_id,
-                date=date_int,
-                chat=cq.message.chat,
-                text=text,
-            )
-            m.from_user = cq.from_user
-            return m
-
-        @dp.callback_query_handler(lambda c: c.data and c.data.startswith("menu_"))
-        async def menu_callbacks(callback_query: types.CallbackQuery):
-            data = callback_query.data
-            uid = callback_query.from_user.id
-            chat_id = callback_query.message.chat.id
-            msg_date_int = _safe_message_date_to_int(callback_query.message.date)
-
-            if data == "menu_help":
-                await bot.send_message(chat_id, MESSAGES["help"])
-
-            elif data == "menu_newgame":
-                pending_new_game.add(uid)
-                await bot.send_message(chat_id, MESSAGES["newgame_prompt"])
-
-            elif data == "menu_mytargets":
-                fake_msg = _make_fake_msg(callback_query, msg_date_int, "/mytargets")
-                await cmd_mytargets(fake_msg)
-
-            elif data == "menu_mygames":
-                fake_msg = _make_fake_msg(callback_query, msg_date_int, "/mygames")
-                await cmd_mygames(fake_msg)
-
-            elif data == "menu_players":
-                fake_msg = _make_fake_msg(callback_query, msg_date_int, "/players")
-                await cmd_players(fake_msg)
-
-            elif data == "menu_status":
-                fake_msg = _make_fake_msg(callback_query, msg_date_int, "/status")
-                await cmd_status(fake_msg)
-
-            elif data == "menu_startgame":
-                fake_msg = _make_fake_msg(callback_query, msg_date_int, "/startgame")
-                await cmd_startgame(fake_msg)
-
-            elif data == "menu_finishgame":
-                fake_msg = _make_fake_msg(callback_query, msg_date_int, "/finishgame")
-                await cmd_finishgame(fake_msg)
-
-            await bot.answer_callback_query(callback_query.id)
-
-        # -------------------- Обработка текста --------------------
-
-        @dp.message_handler()
-        async def handle_text(message: types.Message):
-            uid = message.from_user.id
-            text = (message.text or "").strip()
-
-            if uid in pending_new_game:
-                pending_new_game.remove(uid)
-
-                game_name = text[:200].strip()
-                if not game_name:
-                    await bot.send_message(message.chat.id, "❌ Название не может быть пустым.")
+            if action == "wish":
+                if not info:
+                    await target.answer(msg.GAME_NOT_FOUND)
                     return
-
-                creator_tg = (message.from_user.username or "").strip() or None
-                creator_full = " ".join(filter(None, [message.from_user.first_name, message.from_user.last_name])).strip() or creator_tg or str(uid)
-
-                try:
-                    g = GameManager.create_game(uid, creator_full, game_name, creator_tg)
-                    # проверка, что участник создан
-                    db = SessionLocal()
-                    try:
-                        exists = db.query(Participant).filter(Participant.game_id == g["id"], Participant.user_id == uid).first()
-                        if not exists:
-                            logger.warning("After create_game participant missing for game=%s user=%s", g["id"], uid)
-                        else:
-                            logger.info("Participant created OK for game=%s user=%s", g["id"], uid)
-                    finally:
-                        db.close()
-
-                    await bot.send_message(
-                        message.chat.id,
-                        MESSAGES["game_created"].format(
-                            name=g["name"],
-                            code=g["id"],
-                            bot=bot_username
-                        ),
-                        reply_markup=main_menu_keyboard(is_admin=True)
-                    )
-                except Exception as e:
-                    logger.exception("Error creating game: %s", e)
-                    await bot.send_message(message.chat.id, "❌ Не удалось создать игру.")
+                if info["status"] == "finished":
+                    await target.answer(msg.WISHLIST_GAME_FINISHED)
+                    return
+                if not _is_member(info, uid):
+                    await target.answer(msg.NOT_IN_GAME)
+                    return
+                await _prompt_wishlist(target, state, info)
                 return
 
-            # Если текст похож на код игры
-            if len(text) == 8 and text.isalnum():
-                await bot.send_message(
-                    message.chat.id,
-                    f"🔍 Похоже на код игры.\n"
-                    f"Присоединиться: https://t.me/{bot_username}?start=join_{text.upper()}"
+            if action == "leave":
+                if not info:
+                    await target.answer(msg.GAME_NOT_FOUND)
+                    return
+                if info["creator_id"] == uid:
+                    await target.answer(msg.LEAVE_ADMIN_HINT)
+                    return
+                if info["status"] == "finished":
+                    await target.answer(msg.ALREADY_FINISHED)
+                    return
+                if info["status"] == "active":
+                    await target.answer(msg.LEAVE_STARTED)
+                    return
+                if not _is_member(info, uid):
+                    await target.answer(msg.NOT_IN_GAME)
+                    return
+                text = msg.LEAVE_CONFIRM.format(
+                    name=escape_limited(info["name"], MAX_GAME_NAME)
                 )
+                markup = _kb(
+                    [
+                        [("🚪 Да, выйти", f"g:leave_yes:{code}")],
+                        [("⬅️ К игре", f"g:card:{code}")],
+                    ]
+                )
+                await _edit_or_send(target, text, markup)
                 return
 
-            await bot.send_message(message.chat.id, MESSAGES["unknown_command"])
+            if action == "leave_yes":
+                ok, result = GameManager.leave_game(code, uid)
+                if ok:
+                    name = info["name"] if info else code
+                    await _edit_or_send(
+                        target,
+                        msg.LEAVE_DONE.format(name=escape_limited(name, MAX_GAME_NAME)),
+                        None,
+                    )
+                elif info:
+                    text, markup = render_game_card(
+                        info, uid, bot_username, actions=True
+                    )
+                    await _edit_or_send(target, result + "\n\n" + text, markup)
+                else:
+                    await _edit_or_send(target, result, None)
+                return
 
-        # -------------------- Очередь апдейтов --------------------
+            if action == "start":
+                if not info:
+                    await _edit_or_send(target, msg.GAME_NOT_FOUND, None)
+                    return
+                text, markup = _start_confirmation(info, uid)
+                await _edit_or_send(target, text, markup)
+                return
 
-        async def process_queue():
-            logger.info("Aiogram worker started")
-            while True:
-                try:
-                    update_data = update_queue.get(timeout=1)
-                except queue.Empty:
-                    await asyncio.sleep(0.1)
-                    continue
+            if action == "start_yes":
+                if not info:
+                    await _edit_or_send(target, msg.GAME_NOT_FOUND, None)
+                    return
+                await _do_start_game(target, uid, code)
+                return
 
-                try:
-                    update = types.Update(**update_data)
-                    await dp.process_update(update)
-                except Exception as e:
-                    logger.exception("Error processing update: %s", e)
-                finally:
-                    try:
-                        update_queue.task_done()
-                    except Exception:
-                        pass
+            if action == "finish":
+                if not info:
+                    await _edit_or_send(target, msg.GAME_NOT_FOUND, None)
+                    return
+                text, markup = _finish_confirmation(info, uid)
+                await _edit_or_send(target, text, markup)
+                return
 
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        loop.create_task(process_queue())
+            if action == "finish_yes":
+                if not info:
+                    await _edit_or_send(target, msg.GAME_NOT_FOUND, None)
+                    return
+                await _do_finish_game(target, uid, info, code)
+                return
 
+            if action == "delete":
+                if not info:
+                    await _edit_or_send(target, msg.GAME_NOT_FOUND, None)
+                    return
+                text, markup = _delete_confirmation(info, uid)
+                await _edit_or_send(target, text, markup)
+                return
+
+            if action == "delete_yes":
+                ok, result = GameManager.delete_game(code, uid)
+                if ok:
+                    name = info["name"] if info else code
+                    await _edit_or_send(
+                        target,
+                        msg.DELETE_DONE.format(name=escape_limited(name, MAX_GAME_NAME)),
+                        None,
+                    )
+                elif info:
+                    text, markup = render_game_card(
+                        info, uid, bot_username, actions=True
+                    )
+                    await _edit_or_send(target, result + "\n\n" + text, markup)
+                else:
+                    await _edit_or_send(target, result, None)
+                return
+
+            await target.answer(msg.STALE_BUTTON)
+            return
+
+        await target.answer(msg.STALE_BUTTON)
+
+    # ---------------- всё остальное ----------------
+
+    @router.message(F.text)
+    async def on_other_text(message: Message) -> None:
+        if message.chat.type != "private":
+            return
+        await message.answer(msg.UNKNOWN_COMMAND)
+
+    @router.message()
+    async def on_other_message(message: Message) -> None:
+        if message.chat.type == "private":
+            await message.answer(msg.TEXT_ONLY)
+
+
+# ---------------------------------------------------------------------------
+# Dispatcher, вебхук и фоновый поток
+# ---------------------------------------------------------------------------
+
+
+def create_dispatcher(bot: Bot, settings: Settings) -> Dispatcher:
+    dp = Dispatcher(storage=MemoryStorage())
+    router = Router(name="secret_santa")
+    _register_handlers(router, bot, settings)
+    dp.include_router(router)
+
+    @dp.errors()
+    async def _on_error(event: ErrorEvent) -> bool:
+        logger.error(
+            "Unhandled error while processing update",
+            exc_info=event.exception,
+        )
+        update = event.update
         try:
-            loop.run_forever()
+            if isinstance(update.message, Message):
+                await update.message.answer(msg.ERROR_GENERIC)
+            elif update.callback_query is not None:
+                await update.callback_query.answer(msg.ERROR_GENERIC, show_alert=True)
+        except Exception:
+            logger.debug("Could not tell the user about the error", exc_info=True)
+        return True
+
+    return dp
+
+
+async def _configure_webhook(bot: Bot, settings: Settings) -> None:
+    delay = 2
+    while True:
+        try:
+            ok = await bot.set_webhook(
+                url=settings.webhook_url,
+                secret_token=settings.webhook_secret,
+                allowed_updates=ALLOWED_UPDATES,
+                drop_pending_updates=False,
+            )
+            if ok:
+                logger.info("Webhook configured: %s", settings.webhook_url)
+                break
+            logger.warning("Telegram did not confirm the webhook setup")
+        except Exception as exc:
+            logger.warning(
+                "Webhook setup failed (retry in %s s): %s", delay, type(exc).__name__
+            )
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 300)
+
+    try:
+        await bot.set_my_commands(_bot_commands())
+    except Exception as exc:
+        logger.warning("Could not update bot commands: %s", type(exc).__name__)
+
+
+async def _process_updates(bot: Bot, dp: Dispatcher, update_queue: queue.Queue) -> None:
+    logger.info("Aiogram worker started")
+    seen: OrderedDict[int, None] = OrderedDict()
+    while True:
+        try:
+            update_data = update_queue.get_nowait()
+        except queue.Empty:
+            await asyncio.sleep(0.05)
+            continue
+        try:
+            update_id = (
+                update_data.get("update_id") if isinstance(update_data, dict) else None
+            )
+            if isinstance(update_id, int):
+                if update_id in seen:
+                    logger.info("Duplicate update skipped: %s", update_id)
+                    continue
+                seen[update_id] = None
+                if len(seen) > 2048:
+                    seen.popitem(last=False)
+            try:
+                update = Update.model_validate(update_data)
+            except Exception as exc:
+                logger.warning("Malformed update skipped: %s", type(exc).__name__)
+                continue
+            await dp.feed_update(bot, update)
+        except Exception as exc:
+            logger.error(
+                "Error processing update %s",
+                update_data.get("update_id") if isinstance(update_data, dict) else "?",
+                exc_info=exc,
+            )
         finally:
-            # корректное закрытие сессии бота
-            try:
-                loop.run_until_complete(bot.get_session())
-            except Exception:
-                pass
-            try:
-                loop.run_until_complete(bot.session.close())
-            except Exception:
-                pass
+            update_queue.task_done()
 
-    # Запускаем воркер в отдельном потоке
-    thread = threading.Thread(target=worker, daemon=True)
+
+def _worker_thread(settings: Settings, update_queue: queue.Queue) -> None:
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    bot = Bot(
+        token=settings.bot_token,
+        default=DefaultBotProperties(
+            parse_mode=ParseMode.HTML,
+            link_preview=LinkPreviewOptions(is_disabled=True),
+        ),
+    )
+    dp = create_dispatcher(bot, settings)
+    webhook_task = loop.create_task(_configure_webhook(bot, settings))
+    try:
+        loop.run_until_complete(_process_updates(bot, dp, update_queue))
+    except Exception:
+        logger.exception("Worker thread stopped unexpectedly")
+    finally:
+        webhook_task.cancel()
+        try:
+            loop.run_until_complete(dp.storage.close())
+        except Exception:
+            pass
+        try:
+            loop.run_until_complete(bot.session.close())
+        except Exception:
+            pass
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            pass
+        loop.close()
+
+
+def start_worker(settings: Settings):
+    """Запускает aiogram worker в отдельном потоке и возвращает функцию enqueue."""
+    update_queue: queue.Queue = queue.Queue()
+    thread = threading.Thread(
+        target=_worker_thread,
+        args=(settings, update_queue),
+        name="secret-santa-worker",
+        daemon=True,
+    )
     thread.start()
-
     logger.info("Background worker thread started")
-    return update_queue
+
+    def enqueue_update(update_data: dict) -> None:
+        update_queue.put(update_data)
+
+    return enqueue_update

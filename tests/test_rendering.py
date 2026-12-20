@@ -1,0 +1,219 @@
+from app import messages as msg
+from app.utils import clip, escape_html, escape_limited, is_game_code, normalize_username
+from app.worker import (
+    main_menu_keyboard,
+    render_game_card,
+    render_games_list,
+    render_participants,
+    render_target_message,
+    render_wishlist_choices,
+)
+
+CODE = "ABC12345"
+
+
+def make_info(status="waiting", participants=None, **overrides):
+    if participants is None:
+        participants = [
+            {
+                "user_id": 1001,
+                "username": "alice_admin",
+                "full_name": "Alice <Admin>",
+                "has_wishlist": True,
+            },
+            {
+                "user_id": 1002,
+                "username": None,
+                "full_name": '<a href="https://evil">Bob</a>',
+                "has_wishlist": False,
+            },
+        ]
+    info = {
+        "id": CODE,
+        "name": "Новый год в офисе",
+        "creator_id": 1001,
+        "creator_name": "Alice <Admin>",
+        "status": status,
+        "budget": "до 1000 ₽",
+        "created_at": "2026-12-20T12:00:00",
+        "started_at": None,
+        "participants": participants,
+    }
+    info.update(overrides)
+    return info
+
+
+def callbacks(markup):
+    if markup is None:
+        return []
+    return [button.callback_data for row in markup.inline_keyboard for button in row]
+
+
+def texts(markup):
+    if markup is None:
+        return []
+    return [button.text for row in markup.inline_keyboard for button in row]
+
+
+def test_card_escapes_user_content_and_admin_buttons():
+    info = make_info(
+        name='<b>X</b> & "Y"',
+        budget="<script>alert(1)</script>",
+        creator_name="<i>Admin</i>",
+    )
+    text, markup = render_game_card(info, 1001)
+
+    assert "<b>X</b>" not in text
+    assert "&lt;b&gt;X&lt;/b&gt; &amp; \"Y\"" in text
+    assert "<script>" not in text and "&lt;script&gt;alert(1)&lt;/script&gt;" in text
+    assert "<i>Admin</i>" not in text and "&lt;i&gt;Admin&lt;/i&gt;" in text
+    assert "<a href=\"https://evil\">" not in text
+    assert "&lt;a href=" in text
+    assert "&lt;Admin&gt;" in text  # имя участника тоже экранировано
+
+    callbacks_list = callbacks(markup)
+    assert f"g:start:{CODE}" in callbacks_list
+    assert f"g:delete:{CODE}" in callbacks_list
+    assert f"g:wish:{CODE}" in callbacks_list
+    assert f"g:leave:{CODE}" not in callbacks_list
+    assert f"g:join:{CODE}" not in callbacks_list
+
+
+def test_card_buttons_by_role_and_status():
+    waiting_admin = render_game_card(make_info("waiting"), 1001)
+    assert set(callbacks(waiting_admin[1])) == {
+        f"g:start:{CODE}",
+        f"g:delete:{CODE}",
+        f"g:wish:{CODE}",
+    }
+
+    waiting_member = render_game_card(make_info("waiting"), 1002)
+    assert set(callbacks(waiting_member[1])) == {f"g:wish:{CODE}", f"g:leave:{CODE}"}
+
+    waiting_stranger = render_game_card(make_info("waiting"), 1003)
+    assert callbacks(waiting_stranger[1]) == [f"g:join:{CODE}"]
+
+    active = make_info("active")
+    active_admin = render_game_card(active, 1001)
+    assert set(callbacks(active_admin[1])) == {
+        f"g:target:{CODE}",
+        f"g:wish:{CODE}",
+        f"g:finish:{CODE}",
+    }
+    active_member = render_game_card(active, 1002)
+    assert set(callbacks(active_member[1])) == {f"g:target:{CODE}", f"g:wish:{CODE}"}
+    assert callbacks(render_game_card(active, 1003)[1]) == []
+
+    finished = render_game_card(make_info("finished"), 1001)
+    assert finished[1] is None
+    assert "Игра завершена" in finished[0]
+
+    # В группе кнопок нет, и текст не предлагает нажимать несуществующие кнопки.
+    for info in (make_info("waiting"), make_info("active"), make_info("finished")):
+        text_group, markup_group = render_game_card(info, 1001, actions=False)
+        assert markup_group is None
+        assert "Нажмите «" not in text_group
+        assert "по кнопке" not in text_group
+
+
+def test_card_links_and_escaped_participant_marks():
+    text, _ = render_game_card(make_info(), 1001)
+    assert '<a href="https://t.me/alice_admin">' in text
+    assert "👑" in text
+    assert "📝" in text and "❔" in text
+    assert "3" not in text.split("Участников:")[1].split("·")[0]  # всего два участника
+    assert "пожелания заполнили: 1" in text
+    assert "20.12.2026" in text
+
+
+def test_card_length_is_bounded_for_large_games():
+    participants = [
+        {
+            "user_id": 5000 + i,
+            "username": f"very_long_username_{i:02d}_abcdefghij",
+            "full_name": "<" * 200 + f" {i}",
+            "has_wishlist": i % 2 == 0,
+        }
+        for i in range(100)
+    ]
+    info = make_info(participants=participants, name="<" * 300, creator_id=5000)
+    text, markup = render_game_card(info, 5000)
+    assert len(text) <= 4096
+    assert "… и ещё 70 участников" in text
+    assert markup is not None
+
+    participants_text = render_participants(info)
+    assert len(participants_text) <= 4096
+    assert "… и ещё 70 участников" in participants_text
+
+
+def test_target_message_escapes_and_links():
+    target = {
+        "user_id": 1002,
+        "username": "bob_santa",
+        "full_name": "<b>Боб</b> & Co",
+        "wishlist": "<script>alert(1)</script> & чай",
+    }
+    text = render_target_message("Игра <b>№1</b> & друзья", target)
+    assert "&lt;b&gt;Боб&lt;/b&gt; &amp; Co" in text
+    assert "(@bob_santa)" in text
+    assert '<a href="https://t.me/bob_santa">' in text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt; &amp; чай" in text
+    assert "<script>" not in text
+    assert "Игра &lt;b&gt;№1&lt;/b&gt; &amp; друзья" in text
+
+    no_wishlist = render_target_message("Игра", {**target, "wishlist": None})
+    assert "Пожелания пока не указаны" in no_wishlist
+    assert render_target_message("Игра", None) == msg.TARGET_MISSING
+
+    # Даже очень длинные пожелания не превышают лимит сообщения Telegram.
+    huge = render_target_message("Игра", {**target, "wishlist": "<" * 1000})
+    assert len(huge) <= 4096
+    assert huge.rstrip().endswith("</i>") or "…" in huge
+
+
+def test_entity_safe_limit_and_utils():
+    value = escape_limited("<" * 100, 20)
+    assert len(value) <= 20
+    assert value.endswith("…")
+    assert "&lt;" in value
+    # после удаления корректных сущностей не остаётся «голых» амперсандов
+    import re
+
+    leftover = re.sub(r"&(lt|gt|amp|quot|#x27);", "", value)
+    assert "&" not in leftover
+    assert escape_limited("abc", 10) == "abc"
+    assert escape_html("a < b & c") == "a &lt; b &amp; c"
+    assert clip("abcdef", 4) == "abc…"
+    assert is_game_code("abc12345") is True
+    assert is_game_code("ABC1234") is False
+    assert normalize_username(" @user_name ") == "user_name"
+
+
+def test_games_list_and_wishlist_choices():
+    games = [
+        {"id": "WAIT1234", "name": "Ждём <друзей>", "status": "waiting"},
+        {"id": "ACTV1234", "name": "Идёт", "status": "active"},
+        {"id": "DONE1234", "name": "Завершена", "status": "finished"},
+    ]
+    text, markup = render_games_list(games)
+    assert "Ваши игры" in text
+    assert [row[0].callback_data for row in markup.inline_keyboard] == [
+        "g:card:WAIT1234",
+        "g:card:ACTV1234",
+        "g:card:DONE1234",
+    ]
+    labels = texts(markup)
+    assert labels[0].startswith("⏳")
+    assert labels[1].startswith("🎁")
+    assert labels[2].startswith("🏁")
+
+    text, markup = render_wishlist_choices(games[:2])
+    assert "Пожелания" in text
+    assert callbacks(markup) == ["g:wish:WAIT1234", "g:wish:ACTV1234"]
+
+
+def test_main_menu_callbacks_are_unique_and_expected():
+    callbacks_list = callbacks(main_menu_keyboard())
+    assert len(callbacks_list) == len(set(callbacks_list)) == 5
+    assert {"m:new", "m:games", "m:targets", "m:wish", "m:help"} == set(callbacks_list)

@@ -1,11 +1,21 @@
 # app/models.py
-# SQLAlchemy модели: Game и Participant
+# SQLAlchemy модели: Game и Participant.
+# Схема полностью совместима с уже существующей базой PostgreSQL на Railway:
+# новые колонки не добавляются.
+
+from datetime import datetime
 
 from sqlalchemy import (
-    Column, Integer, String, Boolean, DateTime, Text, ForeignKey
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
-from datetime import datetime
 
 from app.database import Base
 
@@ -13,7 +23,7 @@ from app.database import Base
 class Game(Base):
     __tablename__ = "games"
 
-    id = Column(String(50), primary_key=True)  # код игры (ABC123XY)
+    id = Column(String(50), primary_key=True)  # код игры (ABC12345)
     name = Column(String(200), nullable=False)
 
     admin_id = Column(Integer, nullable=False)
@@ -28,18 +38,22 @@ class Game(Base):
     started_at = Column(DateTime, nullable=True)
 
     gift_price = Column(String(100), nullable=True)
-    wishlist = Column(Text, nullable=True)
+    wishlist = Column(Text, nullable=True)  # не используется, оставлено для совместимости
 
-    # связь с участниками
     participants = relationship(
         "Participant",
         back_populates="game",
-        cascade="all, delete-orphan"
+        cascade="all, delete-orphan",
     )
 
 
 class Participant(Base):
     __tablename__ = "participants"
+    __table_args__ = (
+        # Ограничение появится в новых базах; в существующей базе его нет,
+        # поэтому дубли дополнительно проверяются в коде GameManager.
+        UniqueConstraint("game_id", "user_id", name="uq_participants_game_user"),
+    )
 
     id = Column(Integer, primary_key=True)
 
@@ -54,5 +68,4 @@ class Participant(Base):
     # кому этот участник дарит
     target_id = Column(Integer, nullable=True, index=True)
 
-    # связь с игрой
     game = relationship("Game", back_populates="participants")
