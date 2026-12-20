@@ -1,6 +1,9 @@
 from app import messages as msg
 from app.utils import clip, escape_html, escape_limited, is_game_code, normalize_username
 from app.worker import (
+    WELCOME_IMAGE,
+    _progress_bar,
+    _share_url,
     main_menu_keyboard,
     render_game_card,
     render_games_list,
@@ -85,10 +88,16 @@ def test_card_buttons_by_role_and_status():
         f"g:start:{CODE}",
         f"g:delete:{CODE}",
         f"g:wish:{CODE}",
+        f"g:invite:{CODE}",
+        f"g:remind:{CODE}",
     }
 
     waiting_member = render_game_card(make_info("waiting"), 1002)
-    assert set(callbacks(waiting_member[1])) == {f"g:wish:{CODE}", f"g:leave:{CODE}"}
+    assert set(callbacks(waiting_member[1])) == {
+        f"g:wish:{CODE}",
+        f"g:leave:{CODE}",
+        f"g:invite:{CODE}",
+    }
 
     waiting_stranger = render_game_card(make_info("waiting"), 1003)
     assert callbacks(waiting_stranger[1]) == [f"g:join:{CODE}"]
@@ -99,9 +108,15 @@ def test_card_buttons_by_role_and_status():
         f"g:target:{CODE}",
         f"g:wish:{CODE}",
         f"g:finish:{CODE}",
+        f"g:gift_sent:{CODE}",
+        f"g:remind:{CODE}",
     }
     active_member = render_game_card(active, 1002)
-    assert set(callbacks(active_member[1])) == {f"g:target:{CODE}", f"g:wish:{CODE}"}
+    assert set(callbacks(active_member[1])) == {
+        f"g:target:{CODE}",
+        f"g:wish:{CODE}",
+        f"g:gift_sent:{CODE}",
+    }
     assert callbacks(render_game_card(active, 1003)[1]) == []
 
     finished = render_game_card(make_info("finished"), 1001)
@@ -121,8 +136,8 @@ def test_card_links_and_escaped_participant_marks():
     assert '<a href="https://t.me/alice_admin">' in text
     assert "👑" in text
     assert "📝" in text and "❔" in text
-    assert "3" not in text.split("Участников:")[1].split("·")[0]  # всего два участника
-    assert "пожелания заполнили: 1" in text
+    assert "👥 Участников: 2" in text
+    assert "▰▰▰▰▰▱▱▱▱▱  1/2" in text
     assert "20.12.2026" in text
 
 
@@ -133,18 +148,26 @@ def test_card_length_is_bounded_for_large_games():
             "username": f"very_long_username_{i:02d}_abcdefghij",
             "full_name": "<" * 200 + f" {i}",
             "has_wishlist": i % 2 == 0,
+            "gift_sent": i % 3 == 0,
         }
         for i in range(100)
     ]
-    info = make_info(participants=participants, name="<" * 300, creator_id=5000)
-    text, markup = render_game_card(info, 5000)
-    assert len(text) <= 4096
-    assert "… и ещё 70 участников" in text
-    assert markup is not None
+    for status in ("waiting", "active", "finished"):
+        info = make_info(
+            status,
+            participants=participants,
+            name="<" * 300,
+            creator_id=5000,
+        )
+        text, markup = render_game_card(info, 5000)
+        assert len(text) <= 4096, (status, len(text))
+        assert "… и ещё 70 участников" in text
+        if status == "waiting":
+            assert markup is not None
 
-    participants_text = render_participants(info)
-    assert len(participants_text) <= 4096
-    assert "… и ещё 70 участников" in participants_text
+        participants_text = render_participants(info)
+        assert len(participants_text) <= 4096, (status, len(participants_text))
+        assert "… и ещё 70 участников" in participants_text
 
 
 def test_target_message_escapes_and_links():
@@ -197,7 +220,7 @@ def test_games_list_and_wishlist_choices():
         {"id": "DONE1234", "name": "Завершена", "status": "finished"},
     ]
     text, markup = render_games_list(games)
-    assert "Ваши игры" in text
+    assert "Мои игры" in text
     assert [row[0].callback_data for row in markup.inline_keyboard] == [
         "g:card:WAIT1234",
         "g:card:ACTV1234",
@@ -209,7 +232,7 @@ def test_games_list_and_wishlist_choices():
     assert labels[2].startswith("🏁")
 
     text, markup = render_wishlist_choices(games[:2])
-    assert "Пожелания" in text
+    assert "Куда добавить пожелания" in text
     assert callbacks(markup) == ["g:wish:WAIT1234", "g:wish:ACTV1234"]
 
 
@@ -217,3 +240,74 @@ def test_main_menu_callbacks_are_unique_and_expected():
     callbacks_list = callbacks(main_menu_keyboard())
     assert len(callbacks_list) == len(set(callbacks_list)) == 5
     assert {"m:new", "m:games", "m:targets", "m:wish", "m:help"} == set(callbacks_list)
+
+
+def test_progress_bar_and_share_url():
+    assert _progress_bar(0, 0) == "▱" * 10
+    assert _progress_bar(0, 5) == "▱" * 10
+    assert _progress_bar(5, 5) == "▰" * 10
+    assert _progress_bar(1, 3) == "▰▰▰▱▱▱▱▱▱▱"
+    assert _progress_bar(99, 100) == "▰" * 10
+
+    url = _share_url("test_bot", CODE, "Игра «Ёлка» & друзья")
+    assert url.startswith("https://t.me/share/url?url=")
+    assert "https%3A%2F%2Ft.me%2Ftest_bot%3Fstart%3Djoin_" + CODE in url
+    assert "&text=" in url
+    assert " " not in url
+
+
+def test_welcome_banner_asset_exists():
+    assert WELCOME_IMAGE.is_file()
+    raw = WELCOME_IMAGE.read_bytes()
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+    assert 20_000 < len(raw) < 5 * 1024 * 1024
+    # 1280x720 закодированы в IHDR (большой endian)
+    assert int.from_bytes(raw[16:20], "big") == 1280
+    assert int.from_bytes(raw[20:24], "big") == 720
+
+
+def test_active_card_shows_gift_progress_and_marks():
+    participants = [
+        {
+            "user_id": 1001,
+            "username": "alice_admin",
+            "full_name": "Alice",
+            "has_wishlist": True,
+            "gift_sent": True,
+        },
+        {
+            "user_id": 1002,
+            "username": "bob_user",
+            "full_name": "Bob",
+            "has_wishlist": True,
+            "gift_sent": False,
+        },
+    ]
+    info = make_info("active", participants=participants)
+
+    admin_text, admin_markup = render_game_card(info, 1001)
+    assert "🎁 <b>Подарки отправлены</b>" in admin_text
+    assert _progress_bar(1, 2) + "  1/2" in admin_text
+    assert "🎁 подарок отправлен" in admin_text
+    # У Alice отметка стоит -> кнопка предлагает её отменить.
+    assert f"g:gift_unsent:{CODE}" in callbacks(admin_markup)
+    assert f"g:gift_sent:{CODE}" not in callbacks(admin_markup)
+    labels = dict(
+        (button.callback_data, button.text)
+        for row in admin_markup.inline_keyboard
+        for button in row
+        if button.callback_data
+    )
+    assert labels[f"g:gift_unsent:{CODE}"] == "↩️ Отменить отметку"
+
+    # У Bob отметки нет -> кнопка предлагает отметить отправку.
+    member_text, member_markup = render_game_card(info, 1002)
+    assert "1/2" in member_text
+    assert f"g:gift_sent:{CODE}" in callbacks(member_markup)
+    assert f"g:gift_unsent:{CODE}" not in callbacks(member_markup)
+    assert "✅ Подарок отправлен" in texts(member_markup)
+
+    # В ожидании прогресс подарков не показывается.
+    waiting_text, _ = render_game_card(make_info("waiting"), 1001)
+    assert "Подарки отправлены" not in waiting_text
+    assert "подарок отправлен" not in waiting_text

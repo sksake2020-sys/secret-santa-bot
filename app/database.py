@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 import os
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -68,12 +68,40 @@ SessionLocal = sessionmaker(
 Base = declarative_base()
 
 
+def _ensure_schema_upgrades() -> None:
+    """Безопасно добавляет новые nullable-колонки в уже существующую базу.
+
+    create_all() не изменяет существующие таблицы, поэтому для старой базы
+    PostgreSQL колонка participants.gift_sent_at добавляется отдельным
+    идемпотентным ALTER TABLE. Данные и старые колонки не затрагиваются.
+    """
+    inspector = inspect(engine)
+    if "participants" not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns("participants")}
+    if "gift_sent_at" not in columns:
+        # На PostgreSQL используем IF NOT EXISTS: production и test могли стартовать
+        # одновременно и оба увидеть старую схему. SQLite такого синтаксиса для
+        # ADD COLUMN не поддерживает, но там миграцию выполняет один процесс.
+        if_not_exists = "IF NOT EXISTS " if engine.dialect.name == "postgresql" else ""
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE participants ADD COLUMN "
+                    + if_not_exists
+                    + "gift_sent_at TIMESTAMP NULL"
+                )
+            )
+        logger.info("Schema upgrade applied: participants.gift_sent_at")
+
+
 def init_db() -> None:
-    """Создаёт недостающие таблицы. Существующие данные не трогает."""
+    """Создаёт недостающие таблицы и безопасные новые колонки. Данные не трогает."""
     from app import models  # noqa: F401  (регистрирует модели в Base.metadata)
 
     try:
         Base.metadata.create_all(bind=engine)
+        _ensure_schema_upgrades()
         logger.info("Database tables created/checked successfully")
     except Exception as exc:  # pragma: no cover - зависит от инфраструктуры
         logger.exception("Error creating database tables: %s", exc)

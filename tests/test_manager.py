@@ -241,3 +241,34 @@ def test_get_my_games_order_and_stats():
         "finished": 1,
         "players": 2,
     }
+
+
+def test_gift_status_can_be_marked_only_in_active_game():
+    gid = make_game(join=[1002, 1003])
+    ok, res = GameManager.set_gift_sent(gid, 1001, True)
+    assert not ok and "жеребьёвка" in res.lower()
+
+    assert GameManager.start_game(gid, 1001)[0]
+
+    def sent_map():
+        info = GameManager.get_game_info(gid)
+        return {p["user_id"]: p["gift_sent"] for p in info["participants"]}
+
+    assert sent_map() == {1001: False, 1002: False, 1003: False}
+    ok, res = GameManager.set_gift_sent(gid, 1002, True)
+    assert ok and "отправлен" in res
+    assert sent_map() == {1001: False, 1002: True, 1003: False}
+    # повторная отметка идемпотентна
+    assert GameManager.set_gift_sent(gid, 1002, True)[0]
+    assert sent_map()[1002] is True
+    # снять отметку
+    assert GameManager.set_gift_sent(gid, 1002, False)[0]
+    assert sent_map()[1002] is False
+    # посторонний пользователь не может менять статус
+    ok, res = GameManager.set_gift_sent(gid, 1004, True)
+    assert not ok and "не участвуете" in res
+    assert sent_map() == {1001: False, 1002: False, 1003: False}
+
+    assert GameManager.finish_game(gid, 1001)[0]
+    ok, res = GameManager.set_gift_sent(gid, 1001, True)
+    assert not ok and "завершена" in res

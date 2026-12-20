@@ -35,6 +35,16 @@ class RecordingBot(Bot):
 
     async def __call__(self, method, request_timeout=None):
         name = type(method).__name__
+        if name == "SendPhoto":
+            self.sent.append(
+                {
+                    "chat_id": int(method.chat_id),
+                    "text": method.caption or "",
+                    "reply_markup": method.reply_markup,
+                    "photo": method.photo,
+                }
+            )
+            return None
         if name == "SendMessage":
             if int(method.chat_id) in self.fail_chat_ids:
                 raise TelegramForbiddenError(
@@ -54,6 +64,7 @@ class RecordingBot(Bot):
                     "chat_id": method.chat_id,
                     "message_id": method.message_id,
                     "text": method.text,
+                    "reply_markup": method.reply_markup,
                 }
             )
             return True
@@ -194,7 +205,9 @@ async def test_start_shows_welcome_and_menu(upd, bot):
     assert len(bot.sent) == 1
     item = bot.sent[0]
     assert item["chat_id"] == 1001
-    assert "Тайный Санта ждёт вас" in item["text"]
+    assert "Тайный Санта" in item["text"]
+    assert "Обмен подарками, который объединяет" in item["text"]
+    assert "photo" in item and item["photo"] is not None
     assert set(callbacks(item["reply_markup"])) == {
         "m:new",
         "m:games",
@@ -219,7 +232,7 @@ async def test_non_production_worker_does_not_touch_webhook(bot):
 
 async def test_newgame_dialog_escapes_name_and_creates_game_via_callback(upd, bot):
     await upd.message(1001, "/newgame", username="alice_admin", first_name="Alice")
-    assert "Как назвать игру" in bot.sent[-1]["text"]
+    assert "Придумайте название" in bot.sent[-1]["text"]
 
     await upd.message(
         1001,
@@ -280,7 +293,7 @@ async def test_wishlist_flow_draw_and_notifications(upd, bot):
 
     # /wish без аргументов: одна активная игра -> бот спрашивает текст
     await upd.message(1002, "/wish", username="bob_user", first_name="Bob")
-    assert "Пожелания для игры" in bot.sent[-1]["text"]
+    assert "Пожелания" in bot.sent[-1]["text"]
     assert "Офис &amp; ёлка" in bot.sent[-1]["text"]
     assert "g:start" not in str(callbacks(bot.sent[-1]["reply_markup"]))
 
@@ -321,7 +334,7 @@ async def test_wishlist_flow_draw_and_notifications(upd, bot):
         ]
         assert len(to_giver) == 1, giver_id
         text = to_giver[0]["text"]
-        assert "в игре «Офис &amp; ёлка»" in text
+        assert "<b>Офис &amp; ёлка</b>" in text
         target = assignment["target"]
         if target["user_id"] == 1002:
             assert "&lt;b&gt;книгу&lt;/b&gt; &amp; чай" in text
@@ -402,6 +415,157 @@ async def test_draw_reports_undelivered_notifications(upd, bot):
     assert not any(
         m["chat_id"] == 1002 and "Ваш получатель" in m["text"] for m in bot.sent
     )
+
+
+async def test_invite_screen_share_button_and_closed_state(upd, bot):
+    name = 'Ёлка & <друзья> "2027"'
+    gid = GameManager.create_game(1001, "Alice", name, "alice_admin")["id"]
+    assert GameManager.join_game(gid, 1002, "bob_user", "Bob")[0]
+
+    await upd.callback(1002, f"g:invite:{gid}", username="bob_user")
+    edit = bot.edits[-1]
+    text = edit["text"]
+    assert "Приглашение в игру" in text
+    assert "Ёлка &amp; &lt;друзья&gt;" in text
+    assert "<друзья>" not in text
+    assert f"start=join_{gid}" in text
+
+    buttons = [b for row in edit["reply_markup"].inline_keyboard for b in row]
+    url_buttons = [b for b in buttons if b.url]
+    assert len(url_buttons) == 1
+    assert url_buttons[0].text == "📤 Поделиться"
+    assert url_buttons[0].url.startswith("https://t.me/share/url?url=")
+    assert f"start%3Djoin_{gid}" in url_buttons[0].url
+    assert f"g:card:{gid}" in callbacks(edit["reply_markup"])
+
+    assert GameManager.start_game(gid, 1001)[0]
+    await upd.callback(1002, f"g:invite:{gid}", username="bob_user")
+    assert "Приглашать можно только" in bot.edits[-1]["text"]
+
+
+async def test_admin_reminders_and_gift_reminders(upd, bot):
+    gid = GameManager.create_game(1001, "Alice", "Игра & ёлка", "alice_admin")["id"]
+    assert GameManager.join_game(gid, 1002, "bob_user", "Bob")[0]
+    assert GameManager.join_game(gid, 1003, "carol_user", "Carol")[0]
+    assert GameManager.set_wishlist(gid, 1001, "Книга")[0]
+    assert GameManager.set_wishlist(gid, 1003, "Чай")[0]
+
+    await upd.callback(1001, f"g:remind:{gid}", username="alice_admin")
+    assert "Напоминания" in bot.edits[-1]["text"]
+    menu_callbacks = callbacks(bot.edits[-1]["reply_markup"])
+    assert f"g:remind_wish:{gid}" in menu_callbacks
+    assert f"g:remind_gift:{gid}" not in menu_callbacks  # игра ещё не началась
+
+    # Не-организатор не может рассылать напоминания.
+    before = len(bot.sent)
+    await upd.callback(1002, f"g:remind_wish:{gid}", username="bob_user")
+    assert len(bot.sent) == before + 1
+    assert "только создателю" in bot.sent[-1]["text"]
+    assert "Напоминание о пожеланиях" not in bot.sent[-1]["text"]
+
+    # Организатор напоминает только тем, у кого нет пожеланий (здесь — только Bob).
+    bot.sent.clear()
+    await upd.callback(1001, f"g:remind_wish:{gid}", username="alice_admin")
+    reminders = [
+        m
+        for m in bot.sent
+        if m["chat_id"] == 1002 and "Напоминание о пожеланиях" in m["text"]
+    ]
+    assert len(reminders) == 1
+    assert reminders[0]["chat_id"] == 1002
+    assert f"g:wish:{gid}" in callbacks(reminders[0]["reply_markup"])
+    assert "Игра &amp; ёлка" in reminders[0]["text"]
+    result = bot.sent[-1]
+    assert result["chat_id"] == 1001
+    assert "Напоминание о пожеланиях" in result["text"]
+    assert "1</b> из 1" in result["text"]
+
+    assert GameManager.set_wishlist(gid, 1002, "Наушники")[0]
+    bot.sent.clear()
+    await upd.callback(1001, f"g:remind_wish:{gid}", username="alice_admin")
+    assert "у всех участников уже есть пожелания" in bot.sent[-1]["text"]
+
+    assert GameManager.start_game(gid, 1001)[0]
+    bot.edits.clear()
+    await upd.callback(1001, f"g:remind:{gid}", username="alice_admin")
+    menu_callbacks = callbacks(bot.edits[-1]["reply_markup"])
+    assert f"g:remind_wish:{gid}" in menu_callbacks
+    assert f"g:remind_gift:{gid}" in menu_callbacks
+    assert "Без пожеланий: 0 из 3" in bot.edits[-1]["text"]
+    assert "Подарок не отмечен: 3 из 3" in bot.edits[-1]["text"]
+
+    # О напоминании про подарки можно попросить только в идущей игре и только организатору.
+    before = len(bot.sent)
+    await upd.callback(1002, f"g:remind_gift:{gid}", username="bob_user")
+    assert len(bot.sent) == before + 1
+    assert "только создателю" in bot.sent[-1]["text"]
+
+    bot.sent.clear()
+    await upd.callback(1001, f"g:remind_gift:{gid}", username="alice_admin")
+    gift_msgs = [m for m in bot.sent if "Напоминание о подарке</b>" in m["text"]]
+    assert {m["chat_id"] for m in gift_msgs} == {1001, 1002, 1003}
+    assert all(
+        f"g:target:{gid}" in callbacks(m["reply_markup"]) for m in gift_msgs
+    )
+    result = bot.sent[-1]
+    assert result["chat_id"] == 1001
+    assert "Напоминание о подарках" in result["text"]
+    assert "3</b> из 3" in result["text"]
+
+
+async def test_gift_sent_toggle_updates_card_and_notifies_admin(upd, bot):
+    gid = GameManager.create_game(1001, "Alice", "Игра", "alice_admin")["id"]
+    assert GameManager.join_game(gid, 1002, "bob_user", "Bob")[0]
+    assert GameManager.start_game(gid, 1001)[0]
+
+    def gift_map():
+        info = GameManager.get_game_info(gid)
+        return {p["user_id"]: p["gift_sent"] for p in info["participants"]}
+
+    await upd.callback(
+        1002, f"g:gift_sent:{gid}", username="bob_user", first_name="Bob"
+    )
+    assert gift_map() == {1001: False, 1002: True}
+    edit = bot.edits[-1]
+    assert "Подарки отправлены" in edit["text"]
+    assert "1/2" in edit["text"]
+    assert f"g:gift_unsent:{gid}" in callbacks(edit["reply_markup"])
+    assert "↩️ Отменить отметку" in [
+        b.text for row in edit["reply_markup"].inline_keyboard for b in row
+    ]
+
+    notices = [
+        m
+        for m in bot.sent
+        if m["chat_id"] == 1001 and "отметил(а), что подарок отправлен" in m["text"]
+    ]
+    assert len(notices) == 1
+    assert "bob_user" in notices[0]["text"]
+    assert "Отправлено подарков: 1 из 2" in notices[0]["text"]
+    assert f"g:card:{gid}" in callbacks(notices[0]["reply_markup"])
+
+    bot.edits.clear()
+    bot.sent.clear()
+    await upd.callback(
+        1002, f"g:gift_unsent:{gid}", username="bob_user", first_name="Bob"
+    )
+    assert gift_map() == {1001: False, 1002: False}
+    assert f"g:gift_sent:{gid}" in callbacks(bot.edits[-1]["reply_markup"])
+    assert any(
+        m["chat_id"] == 1001 and "снял(а) отметку" in m["text"] for m in bot.sent
+    )
+    assert any(
+        m["chat_id"] == 1001 and "Отправлено подарков: 0 из 2" in m["text"]
+        for m in bot.sent
+    )
+
+    # Посторонний пользователь не может отметить подарок и не шлёт уведомлений.
+    bot.sent.clear()
+    bot.edits.clear()
+    await upd.callback(1003, f"g:gift_sent:{gid}", username="stranger_user")
+    assert gift_map() == {1001: False, 1002: False}
+    assert "не участвуете" in bot.sent[-1]["text"]
+    assert not any("отметил(а)" in m["text"] for m in bot.sent)
 
 
 async def test_start_deep_link_escapes_and_shows_member_card(upd, bot):

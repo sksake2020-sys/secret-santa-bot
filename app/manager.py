@@ -360,6 +360,47 @@ class GameManager:
         finally:
             db.close()
 
+    # ------------------------------------------------------------------ статус подарков
+
+    @staticmethod
+    def set_gift_sent(game_id: str, user_id: int, sent: bool) -> tuple[bool, str]:
+        """Участник отмечает (или снимает отметку), что его подарок отправлен."""
+        code = _normalize_code(game_id)
+        db = SessionLocal()
+        try:
+            game = db.get(Game, code)
+            if not game:
+                return False, "❌ Игра не найдена. Проверьте код."
+            if not game.is_active:
+                return False, "🏁 Игра уже завершена."
+            if not game.is_started:
+                return False, "⏳ Сначала должна пройти жеребьёвка."
+
+            participant = (
+                db.query(Participant)
+                .filter(Participant.game_id == code, Participant.user_id == user_id)
+                .first()
+            )
+            if not participant:
+                return False, "Вы не участвуете в этой игре."
+
+            if sent:
+                if participant.gift_sent_at is None:
+                    participant.gift_sent_at = utcnow_naive()
+            else:
+                participant.gift_sent_at = None
+            db.commit()
+            logger.info("gift_status: game=%s user=%s sent=%s", code, user_id, sent)
+            if sent:
+                return True, "✅ Отмечено: подарок отправлен."
+            return True, "↩️ Отметка об отправке снята."
+        except Exception:
+            db.rollback()
+            logger.exception("Error set_gift_sent")
+            return False, "❌ Не удалось сохранить отметку. Попробуйте ещё раз."
+        finally:
+            db.close()
+
     # ------------------------------------------------------------------ чтение
 
     @staticmethod
@@ -469,6 +510,7 @@ class GameManager:
                     "username": p.username,
                     "full_name": p.full_name,
                     "has_wishlist": bool(p.wishlist and p.wishlist.strip()),
+                    "gift_sent": p.gift_sent_at is not None,
                 }
                 for p in participants
             ]

@@ -9,6 +9,8 @@ import queue
 import threading
 from collections import OrderedDict
 from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -26,6 +28,7 @@ from aiogram.types import (
     BotCommand,
     CallbackQuery,
     ErrorEvent,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -56,6 +59,7 @@ ALLOWED_UPDATES = ["message", "callback_query"]
 MAX_CARD_PARTICIPANTS = 30
 MAX_GAME_BUTTONS = 30
 MAX_DM_FAILURES_SHOWN = 15
+WELCOME_IMAGE = Path(__file__).resolve().parent.parent / "assets" / "welcome.png"
 
 STATUS_META = {
     "waiting": ("⏳", "Ждём участников"),
@@ -81,19 +85,24 @@ class WishlistStates(StatesGroup):
 def _kb(rows) -> InlineKeyboardMarkup | None:
     if not rows:
         return None
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=text, callback_data=data) for text, data in row]
-            for row in rows
-        ]
-    )
+    keyboard = []
+    for row in rows:
+        buttons = []
+        for item in row:
+            if isinstance(item, InlineKeyboardButton):
+                buttons.append(item)
+            else:
+                text, data = item
+                buttons.append(InlineKeyboardButton(text=text, callback_data=data))
+        keyboard.append(buttons)
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
     return _kb(
         [
             [("🆕 Создать игру", "m:new"), ("📋 Мои игры", "m:games")],
-            [("🎯 Мой получатель", "m:targets"), ("✍️ Пожелания", "m:wish")],
+            [("🎁 Мой получатель", "m:targets"), ("✍️ Пожелания", "m:wish")],
             [("❓ Помощь", "m:help")],
         ]
     )
@@ -101,6 +110,24 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
 
 def _invite_url(bot_username: str, code: str) -> str:
     return f"https://t.me/{bot_username}?start=join_{code}"
+
+
+def _share_url(bot_username: str, code: str, name: str) -> str:
+    invite = _invite_url(bot_username, code)
+    text = f"🎅 Присоединяйся к игре «{clip(name, 80)}» в Тайном Санте! Вот ссылка:"
+    return (
+        "https://t.me/share/url?url="
+        + quote(invite, safe="")
+        + "&text="
+        + quote(text, safe="")
+    )
+
+
+def _progress_bar(done: int, total: int, width: int = 10) -> str:
+    if total <= 0:
+        return "▱" * width
+    filled = max(0, min(width, round(done * width / total)))
+    return "▰" * filled + "▱" * (width - filled)
 
 
 def _person_html(username, full_name, user_id, *, limit: int = 48) -> str:
@@ -140,6 +167,8 @@ def _participant_line(index: int, info: dict, participant: dict, name_limit: int
     if participant.get("user_id") == info.get("creator_id"):
         line += " 👑"
     line += " 📝" if participant.get("has_wishlist") else " ❔"
+    if participant.get("gift_sent"):
+        line += " 🎁"
     return line
 
 
@@ -161,18 +190,31 @@ def render_game_card(
     parts = info.get("participants") or []
     count = len(parts)
     wish_count = sum(1 for p in parts if p.get("has_wishlist"))
+    sent_count = sum(1 for p in parts if p.get("gift_sent"))
 
     lines = [
         f"<b>🎄 {escape_limited(info.get('name'), MAX_GAME_NAME)}</b>",
-        f"Код: <code>{escape_html(code)}</code>",
-        f"Статус: {icon} {status_title}",
-        f"Создатель: {escape_limited(info.get('creator_name') or info.get('creator_id') or '—', 48)}",
-        f"Бюджет: {escape_limited(info.get('budget') or 'Без ограничений', MAX_BUDGET_LENGTH)}",
-        f"Создана: {_date_display(info.get('created_at'))}",
-        f"Участников: {count} · пожелания заполнили: {wish_count}",
         "",
-        "<b>Участники:</b>",
+        "<blockquote>"
+        f"{icon} {status_title}\n"
+        f"🔑 Код: <code>{escape_html(code)}</code>\n"
+        f"👥 Участников: {count}\n"
+        f"💰 Бюджет: {escape_limited(info.get('budget') or 'Без ограничений', MAX_BUDGET_LENGTH)}\n"
+        f"👑 Создатель: {escape_limited(info.get('creator_name') or info.get('creator_id') or '—', 48)}\n"
+        f"📅 Создана: {_date_display(info.get('created_at'))}"
+        "</blockquote>",
+        "",
+        "📝 <b>Пожелания</b>",
+        f"{_progress_bar(wish_count, count)}  {wish_count}/{count}",
     ]
+    if status in ("active", "finished"):
+        lines += [
+            "",
+            "🎁 <b>Подарки отправлены</b>",
+            f"{_progress_bar(sent_count, count)}  {sent_count}/{count}",
+        ]
+
+    lines += ["", f"👥 <b>Участники</b>  <i>{count}</i>"]
     if parts:
         for index, participant in enumerate(parts[:MAX_CARD_PARTICIPANTS], 1):
             lines.append(_participant_line(index, info, participant))
@@ -180,25 +222,29 @@ def render_game_card(
         if remaining > 0:
             lines.append(f"… и ещё {remaining} участников — команда /players {escape_html(code)}")
         lines.append("")
-        lines.append("👑 — организатор · 📝 — пожелания заполнены · ❔ — пока нет")
+        legend = "👑 организатор · 📝 пожелания есть · ❔ нет пожеланий"
+        if status != "waiting":
+            legend += " · 🎁 подарок отправлен"
+        lines.append(f"<i>{legend}</i>")
     else:
         lines.append(msg.NO_PARTICIPANTS)
 
     is_admin = info.get("creator_id") == user_id
     is_member = _is_member(info, user_id)
+    me = next((p for p in parts if p.get("user_id") == user_id), None)
     note = ""
-    rows: list[list[tuple[str, str]]] = []
+    rows = []
 
     if status == "waiting":
         if is_admin:
             note = (
-                "Вы организатор. Проверьте состав и проведите жеребьёвку, когда все будут готовы."
+                "Вы организатор. Проверьте состав и запустите жеребьёвку, когда все будут готовы."
                 if actions
                 else "Ждём участников."
             )
         elif is_member:
             note = (
-                "Ждём остальных участников. Пригласите друзей по ссылке-приглашению."
+                "Ждём остальных. Поделитесь приглашением с друзьями!"
                 if actions
                 else "Ждём участников."
             )
@@ -212,43 +258,56 @@ def render_game_card(
                 rows = [
                     [("🎲 Провести жеребьёвку", f"g:start:{code}")],
                     [
-                        ("📝 Мои пожелания", f"g:wish:{code}"),
-                        ("🗑 Удалить игру", f"g:delete:{code}"),
+                        ("📨 Пригласить", f"g:invite:{code}"),
+                        ("🔔 Напоминания", f"g:remind:{code}"),
+                    ],
+                    [
+                        ("✏️ Мои пожелания", f"g:wish:{code}"),
+                        ("🗑 Удалить", f"g:delete:{code}"),
                     ],
                 ]
             elif is_member:
                 rows = [
+                    [("✏️ Мои пожелания", f"g:wish:{code}")],
                     [
-                        ("📝 Мои пожелания", f"g:wish:{code}"),
+                        ("📨 Пригласить друзей", f"g:invite:{code}"),
                         ("🚪 Выйти", f"g:leave:{code}"),
-                    ]
+                    ],
                 ]
             else:
                 rows = [[("🎁 Участвовать", f"g:join:{code}")]]
     elif status == "active":
         if is_member:
             note = (
-                "Жеребьёвка проведена. Получатель доступен по кнопке «🎯 Мой получатель»."
+                "Жеребьёвка прошла. Получатель — в разделе «🎁 Мой получатель»."
                 if actions
                 else "Жеребьёвка проведена: игра идёт."
             )
         else:
             note = "Жеребьёвка уже проведена — присоединиться нельзя."
         if actions and is_member:
+            gift_sent = bool(me and me.get("gift_sent"))
             rows = [
                 [
-                    ("🎯 Мой получатель", f"g:target:{code}"),
-                    ("📝 Пожелания", f"g:wish:{code}"),
-                ]
+                    ("🎁 Мой получатель", f"g:target:{code}"),
+                    ("✏️ Пожелания", f"g:wish:{code}"),
+                ],
+                [
+                    (
+                        "↩️ Отменить отметку" if gift_sent else "✅ Подарок отправлен",
+                        f"g:{'gift_unsent' if gift_sent else 'gift_sent'}:{code}",
+                    )
+                ],
             ]
             if is_admin:
+                rows.append([("🔔 Напоминания", f"g:remind:{code}")])
                 rows.append([("🏁 Завершить игру", f"g:finish:{code}")])
     else:
         note = "Игра завершена. Спасибо всем за участие! 🎄"
 
     if note:
         lines.append("")
-        lines.append(note)
+        lines.append(f"<i>{note}</i>")
     return "\n".join(lines), _kb(rows)
 
 
@@ -291,10 +350,12 @@ def render_target_message(game_name: str, target: dict | None) -> str:
             "возможно, получатель их уже заполнил."
         )
     return (
-        f"<b>🎁 Ваш получатель в игре «{escape_limited(game_name, MAX_GAME_NAME)}»</b>\n\n"
-        f"<b>Кому дарить:</b> {who}\n\n"
-        f"<b>Пожелания:</b>\n{wishlist_html}\n\n"
-        "<i>Пожелания можно менять до конца игры — просто откройте «🎯 Мой получатель» ещё раз.</i>"
+        "<b>🎁 Ваш получатель</b>\n"
+        f"<blockquote>🎄 Игра: <b>{escape_limited(game_name, MAX_GAME_NAME)}</b></blockquote>\n\n"
+        f"👤 <b>Кому дарить</b>\n{who}\n\n"
+        f"📝 <b>Пожелания</b>\n<blockquote>{wishlist_html}</blockquote>\n\n"
+        "<i>Пожелания можно менять до конца игры. Откройте «🎁 Мой получатель» ещё раз, "
+        "чтобы увидеть свежий текст.</i>"
     )
 
 
@@ -302,8 +363,9 @@ def render_participants(info: dict, limit: int = MAX_CARD_PARTICIPANTS) -> str:
     parts = info.get("participants") or []
     icon, status_title = STATUS_META.get(info.get("status"), STATUS_META["finished"])
     header = (
-        f"<b>👥 Участники игры «{escape_limited(info.get('name'), MAX_GAME_NAME)}»</b>\n"
-        f"Статус: {icon} {status_title}\n\n"
+        "<b>👥 Участники</b>\n"
+        f"<blockquote>🎄 <b>{escape_limited(info.get('name'), MAX_GAME_NAME)}</b>\n"
+        f"{icon} {status_title} · всего: {len(parts)}</blockquote>\n\n"
     )
     if not parts:
         return header + msg.NO_PARTICIPANTS
@@ -312,7 +374,10 @@ def render_participants(info: dict, limit: int = MAX_CARD_PARTICIPANTS) -> str:
     remaining = len(parts) - limit
     if remaining > 0:
         text += f"\n\n… и ещё {remaining} участников."
-    text += "\n\n👑 — организатор · 📝 — пожелания заполнены · ❔ — пока нет."
+    legend = "👑 организатор · 📝 пожелания есть · ❔ нет пожеланий"
+    if info.get("status") != "waiting":
+        legend += " · 🎁 подарок отправлен"
+    text += f"\n\n<i>{legend}</i>"
     return text
 
 
@@ -376,6 +441,44 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
             await target.answer(text, reply_markup=markup)
         except Exception:
             logger.exception("Could not send replacement message")
+
+    async def _send_dm(chat_id: int, text: str, markup=None) -> str | None:
+        """Отправляет личное сообщение с одним повтором при TelegramRetryAfter.
+
+        Возвращает None при успехе или короткую причину ошибки (без деталей
+        исключений, чтобы не показывать их пользователю).
+        """
+        for attempt in range(2):
+            try:
+                await bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+                return None
+            except TelegramRetryAfter as exc:
+                if attempt == 0:
+                    await asyncio.sleep(min(exc.retry_after, 30))
+                    continue
+                logger.warning("DM rate limited: chat=%s", chat_id)
+                return _dm_failure_reason(exc)
+            except Exception as exc:
+                logger.warning(
+                    "DM failed: chat=%s error=%s", chat_id, type(exc).__name__
+                )
+                return _dm_failure_reason(exc)
+        return "временная ошибка отправки"
+
+    def _format_failure_lines(failures) -> str:
+        lines = []
+        for person, reason in failures[:MAX_DM_FAILURES_SHOWN]:
+            who = _person_html(
+                person.get("giver_username", person.get("username")),
+                person.get("giver_full_name", person.get("full_name")),
+                person.get("giver_id", person.get("user_id")),
+                limit=40,
+            )
+            lines.append(f"• {who} — {reason}")
+        hidden = len(failures) - MAX_DM_FAILURES_SHOWN
+        if hidden > 0:
+            lines.append(f"… и ещё {hidden} участников.")
+        return "\n".join(lines)
 
     # ---------------- вспомогательные сценарии ----------------
 
@@ -469,9 +572,15 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
             budget=escape_limited(game["budget"], MAX_BUDGET_LENGTH),
             invite_link=invite_html,
         )
+        share_url = _share_url(bot_username, game["id"], game["name"])
         await target.answer(
             text,
-            reply_markup=_kb([[("📋 Открыть карточку", f"g:card:{game['id']}")]]),
+            reply_markup=_kb(
+                [
+                    [("📋 Открыть карточку", f"g:card:{game['id']}")],
+                    [InlineKeyboardButton(text="📤 Поделиться игрой", url=share_url)],
+                ]
+            ),
         )
 
     async def _handle_wish_command(target: Message, state: FSMContext, uid: int) -> None:
@@ -636,30 +745,11 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
 
         for assignment in assignments:
             notification = render_target_message(name, assignment["target"])
-            try:
-                await bot.send_message(chat_id=assignment["giver_id"], text=notification)
+            reason = await _send_dm(assignment["giver_id"], notification)
+            if reason is None:
                 sent += 1
-            except TelegramRetryAfter as exc:
-                try:
-                    await asyncio.sleep(min(exc.retry_after, 30))
-                    await bot.send_message(chat_id=assignment["giver_id"], text=notification)
-                    sent += 1
-                except Exception as retry_exc:
-                    logger.warning(
-                        "DM retry failed: game=%s user=%s error=%s",
-                        code,
-                        assignment["giver_id"],
-                        type(retry_exc).__name__,
-                    )
-                    failures.append((assignment, _dm_failure_reason(retry_exc)))
-            except Exception as exc:
-                logger.warning(
-                    "DM failed: game=%s user=%s error=%s",
-                    code,
-                    assignment["giver_id"],
-                    type(exc).__name__,
-                )
-                failures.append((assignment, _dm_failure_reason(exc)))
+            else:
+                failures.append((assignment, reason))
 
         summary = msg.START_DONE.format(
             name=escape_limited(name, MAX_GAME_NAME), count=count, sent=sent
@@ -668,19 +758,9 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
             target, summary, _kb([[("📋 Карточка игры", f"g:card:{code}")]])
         )
         if failures:
-            lines = []
-            for assignment, reason in failures[:MAX_DM_FAILURES_SHOWN]:
-                who = _person_html(
-                    assignment.get("giver_username"),
-                    assignment.get("giver_full_name"),
-                    assignment["giver_id"],
-                    limit=48,
-                )
-                lines.append(f"• {who} — {reason}")
-            hidden = len(failures) - MAX_DM_FAILURES_SHOWN
-            if hidden > 0:
-                lines.append(f"… и ещё {hidden} участников.")
-            await target.answer(msg.START_DM_FAILED.format(failures="\n".join(lines)))
+            await target.answer(
+                msg.START_DM_FAILED.format(failures=_format_failure_lines(failures))
+            )
 
     async def _do_finish_game(target: Message, uid: int, info: dict, code: str) -> None:
         ok, result = GameManager.finish_game(code, uid)
@@ -697,15 +777,163 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
         for participant in info.get("participants") or []:
             if participant["user_id"] == uid:
                 continue
-            try:
-                await bot.send_message(chat_id=participant["user_id"], text=notify_text)
-            except Exception as exc:
-                logger.warning(
-                    "Finish notify failed: game=%s user=%s error=%s",
-                    code,
-                    participant["user_id"],
-                    type(exc).__name__,
-                )
+            await _send_dm(participant["user_id"], notify_text)
+
+    # ---------------- приглашения, напоминания, статус подарков ----------------
+
+    async def _show_invite_screen(target: Message, uid: int, info: dict) -> None:
+        code = info["id"]
+        if info["status"] != "waiting":
+            await _edit_or_send(
+                target, msg.INVITE_UNAVAILABLE, _kb([[("⬅️ К игре", f"g:card:{code}")]])
+            )
+            return
+        if not _is_member(info, uid):
+            await target.answer(msg.NOT_IN_GAME)
+            return
+        url = _invite_url(bot_username, code)
+        text = msg.INVITE_SCREEN.format(
+            name=escape_limited(info["name"], MAX_GAME_NAME),
+            code=escape_html(code),
+            invite_url=escape_html(url),
+        )
+        markup = _kb(
+            [
+                [
+                    InlineKeyboardButton(
+                        text="📤 Поделиться",
+                        url=_share_url(bot_username, code, info["name"]),
+                    )
+                ],
+                [("⬅️ К игре", f"g:card:{code}")],
+            ]
+        )
+        await _edit_or_send(target, text, markup)
+
+    def _reminder_menu(info: dict) -> tuple[str, InlineKeyboardMarkup | None]:
+        code = info["id"]
+        parts = info.get("participants") or []
+        count = len(parts)
+        no_wishlist = sum(1 for p in parts if not p.get("has_wishlist"))
+        not_sent = sum(1 for p in parts if not p.get("gift_sent"))
+        name = escape_limited(info["name"], MAX_GAME_NAME)
+        rows = [[("✍️ Напомнить о пожеланиях", f"g:remind_wish:{code}")]]
+        if info["status"] == "active":
+            rows.append([("🎁 Напомнить о подарках", f"g:remind_gift:{code}")])
+            text = msg.REMIND_MENU.format(
+                name=name, no_wishlist=no_wishlist, count=count, not_sent=not_sent
+            )
+        else:
+            text = msg.REMIND_MENU_WAITING.format(
+                name=name, no_wishlist=no_wishlist, count=count
+            )
+        rows.append([("⬅️ К игре", f"g:card:{code}")])
+        return text, _kb(rows)
+
+    async def _do_remind_wish(target: Message, uid: int, info: dict) -> None:
+        if info["creator_id"] != uid:
+            await target.answer(msg.REMIND_ADMIN_ONLY)
+            return
+        if info["status"] == "finished":
+            await target.answer(msg.ALREADY_FINISHED)
+            return
+        missing = [
+            p for p in info.get("participants") or [] if not p.get("has_wishlist")
+        ]
+        if not missing:
+            await target.answer(msg.REMIND_WISH_NONE)
+            return
+        text = msg.REMIND_WISH_DM.format(name=escape_limited(info["name"], MAX_GAME_NAME))
+        markup = _kb([[("✍️ Указать пожелания", f"g:wish:{info['id']}")]])
+        failures = []
+        sent = 0
+        for participant in missing:
+            reason = await _send_dm(participant["user_id"], text, markup)
+            if reason is None:
+                sent += 1
+            else:
+                failures.append((participant, reason))
+        result = msg.REMIND_WISH_RESULT.format(sent=sent, total=len(missing))
+        if failures:
+            result += "\n\n" + msg.DM_FAILED_NOTE.format(
+                failures=_format_failure_lines(failures)
+            )
+        await target.answer(result)
+
+    async def _do_remind_gift(target: Message, uid: int, info: dict) -> None:
+        if info["creator_id"] != uid:
+            await target.answer(msg.REMIND_ADMIN_ONLY)
+            return
+        if info["status"] != "active":
+            await target.answer(msg.REMIND_GIFT_UNAVAILABLE)
+            return
+        participants = info.get("participants") or []
+        if not participants:
+            await target.answer(msg.NO_PARTICIPANTS)
+            return
+        text = msg.REMIND_GIFT_DM.format(name=escape_limited(info["name"], MAX_GAME_NAME))
+        markup = _kb([[("🎁 Мой получатель", f"g:target:{info['id']}")]])
+        failures = []
+        sent = 0
+        for participant in participants:
+            reason = await _send_dm(participant["user_id"], text, markup)
+            if reason is None:
+                sent += 1
+            else:
+                failures.append((participant, reason))
+        result = msg.REMIND_GIFT_RESULT.format(sent=sent, total=len(participants))
+        if failures:
+            result += "\n\n" + msg.DM_FAILED_NOTE.format(
+                failures=_format_failure_lines(failures)
+            )
+        await target.answer(result)
+
+    async def _handle_gift_status(target: Message, user, code: str, sent: bool) -> None:
+        uid = user.id
+        info = GameManager.get_game_info(code)
+        if not info:
+            await target.answer(msg.GAME_NOT_FOUND)
+            return
+        if info["status"] == "finished":
+            await target.answer(msg.ALREADY_FINISHED)
+            return
+        if info["status"] != "active":
+            await target.answer("⏳ Сначала должна пройти жеребьёвка.")
+            return
+        if not _is_member(info, uid):
+            await target.answer(msg.NOT_IN_GAME)
+            return
+        ok, result = GameManager.set_gift_sent(code, uid, sent)
+        if not ok:
+            await target.answer(result)
+            return
+        fresh = GameManager.get_game_info(code) or info
+        card_text, markup = render_game_card(fresh, uid, bot_username, actions=True)
+        await _edit_or_send(target, card_text, markup)
+
+        # Организатор не видит чужое сообщение-карточку, поэтому присылаем ему уведомление.
+        if fresh["creator_id"] != uid:
+            sent_count = sum(
+                1 for p in fresh.get("participants") or [] if p.get("gift_sent")
+            )
+            count = len(fresh.get("participants") or [])
+            who = _person_html(
+                user.username, _full_name(user), uid, limit=48
+            )
+            template = (
+                msg.GIFT_SENT_ADMIN_NOTIFY if sent else msg.GIFT_UNSENT_ADMIN_NOTIFY
+            )
+            notice = template.format(
+                who=who,
+                name=escape_limited(fresh["name"], MAX_GAME_NAME),
+                sent=sent_count,
+                count=count,
+            )
+            await _send_dm(
+                fresh["creator_id"],
+                notice,
+                _kb([[("📋 Открыть карточку", f"g:card:{code}")]]),
+            )
 
     # ---------------- команды ----------------
 
@@ -744,6 +972,20 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
                 await message.answer(text, reply_markup=markup)
             return
 
+        if WELCOME_IMAGE.is_file():
+            try:
+                await bot.send_photo(
+                    chat_id=message.chat.id,
+                    photo=FSInputFile(str(WELCOME_IMAGE)),
+                    caption=msg.WELCOME_TEXT,
+                    reply_markup=main_menu_keyboard(),
+                )
+                return
+            except Exception as exc:
+                logger.warning(
+                    "Welcome photo failed (%s), falling back to text",
+                    type(exc).__name__,
+                )
         await message.answer(msg.WELCOME_TEXT, reply_markup=main_menu_keyboard())
 
     @router.message(Command("help"))
@@ -1138,6 +1380,47 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
                     await target.answer(msg.NOT_IN_GAME)
                     return
                 await _prompt_wishlist(target, state, info)
+                return
+
+            if action == "invite":
+                if not info:
+                    await target.answer(msg.GAME_NOT_FOUND)
+                    return
+                await _show_invite_screen(target, uid, info)
+                return
+
+            if action in ("gift_sent", "gift_unsent"):
+                await _handle_gift_status(
+                    target, user, code, sent=action == "gift_sent"
+                )
+                return
+
+            if action == "remind":
+                if not info:
+                    await target.answer(msg.GAME_NOT_FOUND)
+                    return
+                if info["creator_id"] != uid:
+                    await target.answer(msg.REMIND_ADMIN_ONLY)
+                    return
+                if info["status"] == "finished":
+                    await target.answer(msg.ALREADY_FINISHED)
+                    return
+                text, markup = _reminder_menu(info)
+                await _edit_or_send(target, text, markup)
+                return
+
+            if action == "remind_wish":
+                if not info:
+                    await target.answer(msg.GAME_NOT_FOUND)
+                    return
+                await _do_remind_wish(target, uid, info)
+                return
+
+            if action == "remind_gift":
+                if not info:
+                    await target.answer(msg.GAME_NOT_FOUND)
+                    return
+                await _do_remind_gift(target, uid, info)
                 return
 
             if action == "leave":

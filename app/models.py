@@ -68,4 +68,7 @@ class Participant(Base):
     # кому этот участник дарит
     target_id = Column(Integer, nullable=True, index=True)
 
+    # когда Санта отметил, что подарок отправлен (NULL — ещё не отправлен)
+    gift_sent_at = Column(DateTime, nullable=True)
+
     game = relationship("Game", back_populates="participants")
