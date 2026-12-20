@@ -1,7 +1,14 @@
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
 from app import messages as msg
 from app.utils import clip, escape_html, escape_limited, is_game_code, normalize_username
 from app.worker import (
     WELCOME_IMAGE,
+    _due_reminder_threshold,
+    _format_local_datetime,
+    _format_remaining,
+    _parse_local_deadline,
     _progress_bar,
     _share_url,
     main_menu_keyboard,
@@ -90,6 +97,7 @@ def test_card_buttons_by_role_and_status():
         f"g:wish:{CODE}",
         f"g:invite:{CODE}",
         f"g:remind:{CODE}",
+        f"g:settings:{CODE}",
     }
 
     waiting_member = render_game_card(make_info("waiting"), 1002)
@@ -110,6 +118,7 @@ def test_card_buttons_by_role_and_status():
         f"g:finish:{CODE}",
         f"g:gift_sent:{CODE}",
         f"g:remind:{CODE}",
+        f"g:settings:{CODE}",
     }
     active_member = render_game_card(active, 1002)
     assert set(callbacks(active_member[1])) == {
@@ -311,3 +320,49 @@ def test_active_card_shows_gift_progress_and_marks():
     waiting_text, _ = render_game_card(make_info("waiting"), 1001)
     assert "Подарки отправлены" not in waiting_text
     assert "подарок отправлен" not in waiting_text
+
+
+def test_deadline_parsing_formatting_and_thresholds():
+    msk = ZoneInfo("Europe/Moscow")
+    status, parsed = _parse_local_deadline("25.12.2026 20:00", msk)
+    assert status == "ok"
+    assert parsed == datetime(2026, 12, 25, 17, 0)  # Москва UTC+3 -> UTC naive
+
+    status, parsed = _parse_local_deadline("25.12.2026", msk)
+    assert status == "ok"
+    assert parsed == datetime(2026, 12, 25, 20, 59)  # 23:59 по Москве
+
+    assert _parse_local_deadline("-", msk) == ("clear", None)
+    assert _parse_local_deadline("убрать", msk) == ("clear", None)
+    assert _parse_local_deadline("32.13.2026 99:99", msk) == ("invalid", None)
+    assert _parse_local_deadline("завтра", msk) == ("invalid", None)
+
+    assert _format_local_datetime(datetime(2026, 12, 25, 17, 0), "Europe/Moscow") == "25.12.2026 20:00"
+    assert _format_local_datetime("2026-12-31T18:00:00", "Europe/Moscow") == "31.12.2026 21:00"
+
+    assert _due_reminder_threshold(timedelta(hours=25)) is None
+    assert _due_reminder_threshold(timedelta(hours=24)) == "24h"
+    assert _due_reminder_threshold(timedelta(hours=2)) == "24h"
+    assert _due_reminder_threshold(timedelta(hours=1)) == "1h"
+    assert _due_reminder_threshold(timedelta(minutes=30)) == "1h"
+    assert _due_reminder_threshold(timedelta(0)) is None
+    assert _due_reminder_threshold(timedelta(seconds=-5)) is None
+
+    assert _format_remaining(timedelta(days=1, hours=2, minutes=5)) == "1 дн. 2 ч."
+    assert _format_remaining(timedelta(hours=2, minutes=30)) == "2 ч. 30 мин."
+    assert _format_remaining(timedelta(minutes=30)) == "30 мин."
+    assert _format_remaining(timedelta(seconds=-1)) == "время вышло"
+
+
+def test_card_shows_deadlines_in_configured_timezone():
+    info = make_info(
+        "waiting",
+        wishlist_deadline_at="2026-12-25T17:00:00",
+        gift_deadline_at="2026-12-31T18:00:00",
+    )
+    text, _ = render_game_card(info, 1001, timezone_name="Europe/Moscow")
+    assert "⏰ Пожелания до: 25.12.2026 20:00" in text
+    assert "🎁 Подарки до: 31.12.2026 21:00" in text
+
+    text_yekb, _ = render_game_card(info, 1001, timezone_name="Asia/Yekaterinburg")
+    assert "⏰ Пожелания до: 25.12.2026 22:00" in text_yekb

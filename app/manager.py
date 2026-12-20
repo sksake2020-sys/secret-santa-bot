@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import logging
 import secrets
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import distinct, func
+from sqlalchemy.exc import IntegrityError
 
 from app.database import SessionLocal
-from app.models import Game, Participant
+from app.models import DeadlineReminder, Game, Participant
 from app.utils import generate_game_id, normalize_username, utcnow_naive
 
 logger = logging.getLogger(__name__)
@@ -401,6 +403,216 @@ class GameManager:
         finally:
             db.close()
 
+    # ------------------------------------------------------------------ настройки игры
+
+    @staticmethod
+    def set_game_name(game_id: str, user_id: int, name: str) -> tuple[bool, str]:
+        code = _normalize_code(game_id)
+        new_name = (name or "").strip()
+        if not new_name or len(new_name) > MAX_GAME_NAME:
+            return False, f"Название должно быть от 1 до {MAX_GAME_NAME} символов."
+        db = SessionLocal()
+        try:
+            game = db.get(Game, code)
+            if not game:
+                return False, "❌ Игра не найдена. Проверьте код."
+            if game.admin_id != user_id:
+                return False, "👑 Только создатель может менять настройки игры."
+            if not game.is_active:
+                return False, "🏁 Игра уже завершена."
+            game.name = new_name
+            db.commit()
+            logger.info("game_renamed: %s by %s", code, user_id)
+            return True, "✅ Название обновлено."
+        except Exception:
+            db.rollback()
+            logger.exception("Error set_game_name")
+            return False, "❌ Не удалось сохранить название. Попробуйте ещё раз."
+        finally:
+            db.close()
+
+    @staticmethod
+    def set_game_budget(game_id: str, user_id: int, budget: str | None) -> tuple[bool, str]:
+        code = _normalize_code(game_id)
+        new_budget = (budget or "").strip()
+        if len(new_budget) > MAX_BUDGET_LENGTH:
+            return False, f"Бюджет должен быть не длиннее {MAX_BUDGET_LENGTH} символов."
+        if new_budget.lower() in {"-", "—", "нет", "сбросить", "без ограничений"}:
+            new_budget = ""
+        db = SessionLocal()
+        try:
+            game = db.get(Game, code)
+            if not game:
+                return False, "❌ Игра не найдена. Проверьте код."
+            if game.admin_id != user_id:
+                return False, "👑 Только создатель может менять настройки игры."
+            if not game.is_active:
+                return False, "🏁 Игра уже завершена."
+            game.gift_price = new_budget or DEFAULT_BUDGET
+            db.commit()
+            logger.info("game_budget_changed: %s by %s", code, user_id)
+            return True, "✅ Бюджет обновлён."
+        except Exception:
+            db.rollback()
+            logger.exception("Error set_game_budget")
+            return False, "❌ Не удалось сохранить бюджет. Попробуйте ещё раз."
+        finally:
+            db.close()
+
+    @staticmethod
+    def set_deadline(
+        game_id: str,
+        user_id: int,
+        kind: str,
+        deadline_utc: datetime | None,
+    ) -> tuple[bool, str]:
+        """Устанавливает (или снимает) дедлайн пожеланий/подарков. Время — UTC naive."""
+        if kind not in {"wishlist", "gift"}:
+            raise ValueError("kind must be 'wishlist' or 'gift'")
+        code = _normalize_code(game_id)
+        db = SessionLocal()
+        try:
+            game = db.get(Game, code)
+            if not game:
+                return False, "❌ Игра не найдена. Проверьте код."
+            if game.admin_id != user_id:
+                return False, "👑 Только создатель может менять настройки игры."
+            if not game.is_active:
+                return False, "🏁 Игра уже завершена."
+            if kind == "wishlist":
+                game.wishlist_deadline_at = deadline_utc
+            else:
+                game.gift_deadline_at = deadline_utc
+            # Старые отметки для прежнего дедлайна больше не нужны.
+            db.query(DeadlineReminder).filter(
+                DeadlineReminder.game_id == code,
+                DeadlineReminder.kind == kind,
+            ).delete(synchronize_session=False)
+            db.commit()
+            logger.info("deadline_set: game=%s kind=%s value=%s", code, kind, deadline_utc)
+            return True, "✅ Дедлайн обновлён."
+        except Exception:
+            db.rollback()
+            logger.exception("Error set_deadline")
+            return False, "❌ Не удалось сохранить дедлайн. Попробуйте ещё раз."
+        finally:
+            db.close()
+
+    @staticmethod
+    def clear_deadlines(game_id: str, user_id: int) -> tuple[bool, str]:
+        code = _normalize_code(game_id)
+        db = SessionLocal()
+        try:
+            game = db.get(Game, code)
+            if not game:
+                return False, "❌ Игра не найдена. Проверьте код."
+            if game.admin_id != user_id:
+                return False, "👑 Только создатель может менять настройки игры."
+            if not game.is_active:
+                return False, "🏁 Игра уже завершена."
+            game.wishlist_deadline_at = None
+            game.gift_deadline_at = None
+            db.query(DeadlineReminder).filter(
+                DeadlineReminder.game_id == code
+            ).delete(synchronize_session=False)
+            db.commit()
+            logger.info("deadlines_cleared: %s by %s", code, user_id)
+            return True, "✅ Дедлайны убраны."
+        except Exception:
+            db.rollback()
+            logger.exception("Error clear_deadlines")
+            return False, "❌ Не удалось убрать дедлайны. Попробуйте ещё раз."
+        finally:
+            db.close()
+
+    # ------------------------------------------------------------------ автонапоминания
+
+    @staticmethod
+    def get_games_for_reminders() -> list[dict[str, Any]]:
+        """Активные игры с дедлайнами и участниками — для планировщика."""
+        db = SessionLocal()
+        try:
+            games = db.query(Game).filter(Game.is_active.is_(True)).all()
+            result: list[dict[str, Any]] = []
+            for game in games:
+                if game.wishlist_deadline_at is None and game.gift_deadline_at is None:
+                    continue
+                participants = (
+                    db.query(Participant)
+                    .filter(Participant.game_id == game.id)
+                    .order_by(Participant.id)
+                    .all()
+                )
+                result.append(
+                    {
+                        "id": game.id,
+                        "name": game.name,
+                        "is_started": bool(game.is_started),
+                        "wishlist_deadline_at": game.wishlist_deadline_at,
+                        "gift_deadline_at": game.gift_deadline_at,
+                        "participants": [
+                            {
+                                "user_id": p.user_id,
+                                "username": p.username,
+                                "full_name": p.full_name,
+                                "has_wishlist": bool(p.wishlist and p.wishlist.strip()),
+                                "gift_sent": p.gift_sent_at is not None,
+                            }
+                            for p in participants
+                        ],
+                    }
+                )
+            return result
+        except Exception:
+            logger.exception("Error get_games_for_reminders")
+            return []
+        finally:
+            db.close()
+
+    @staticmethod
+    def claim_deadline_reminder(
+        game_id: str,
+        kind: str,
+        threshold: str,
+        deadline_at: datetime,
+    ) -> bool:
+        """Атомарно «занимает» напоминание; False — оно уже было отправлено."""
+        db = SessionLocal()
+        try:
+            exists = (
+                db.query(DeadlineReminder.id)
+                .filter(
+                    DeadlineReminder.game_id == game_id,
+                    DeadlineReminder.kind == kind,
+                    DeadlineReminder.threshold == threshold,
+                    DeadlineReminder.deadline_at == deadline_at,
+                )
+                .first()
+            )
+            if exists:
+                return False
+            db.add(
+                DeadlineReminder(
+                    game_id=game_id,
+                    kind=kind,
+                    threshold=threshold,
+                    deadline_at=deadline_at,
+                    sent_at=utcnow_naive(),
+                )
+            )
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                return False
+            return True
+        except Exception:
+            db.rollback()
+            logger.exception("Error claim_deadline_reminder")
+            return False
+        finally:
+            db.close()
+
     # ------------------------------------------------------------------ чтение
 
     @staticmethod
@@ -523,6 +735,8 @@ class GameManager:
                 "budget": game.gift_price or DEFAULT_BUDGET,
                 "created_at": _iso(game.created_at),
                 "started_at": _iso(game.started_at),
+                "wishlist_deadline_at": _iso(game.wishlist_deadline_at),
+                "gift_deadline_at": _iso(game.gift_deadline_at),
                 "participants": participants_info,
             }
         except Exception:

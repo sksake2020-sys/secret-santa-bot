@@ -8,9 +8,10 @@ import logging
 import queue
 import threading
 from collections import OrderedDict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -50,6 +51,7 @@ from app.utils import (
     escape_limited,
     is_game_code,
     normalize_username,
+    utcnow_naive,
     username_is_valid_for_link,
 )
 
@@ -60,6 +62,7 @@ MAX_CARD_PARTICIPANTS = 30
 MAX_GAME_BUTTONS = 30
 MAX_DM_FAILURES_SHOWN = 15
 WELCOME_IMAGE = Path(__file__).resolve().parent.parent / "assets" / "welcome.png"
+DEADLINE_CHECK_INTERVAL = 30.0
 
 STATUS_META = {
     "waiting": ("⏳", "Ждём участников"),
@@ -75,6 +78,10 @@ class NewGameStates(StatesGroup):
 
 class WishlistStates(StatesGroup):
     waiting_text = State()
+
+
+class EditGameStates(StatesGroup):
+    waiting_value = State()
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +164,65 @@ def _date_display(iso: str | None) -> str:
         return escape_limited(str(iso), 20)
 
 
+def _format_local_datetime(value, timezone_name: str) -> str:
+    """UTC naive/aware datetime (или ISO-строка) -> строка в часовом поясе бота."""
+    if value is None:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(ZoneInfo(timezone_name)).strftime("%d.%m.%Y %H:%M")
+    except (TypeError, ValueError):
+        return escape_limited(str(value), 24)
+
+
+def _parse_local_deadline(text: str, tz: ZoneInfo) -> tuple[str, datetime | None]:
+    """Разбирает 'ДД.ММ.ГГГГ ЧЧ:ММ' (или только дату) в UTC naive.
+
+    Возвращает ("ok", utc_naive) | ("clear", None) | ("invalid", None).
+    """
+    raw = (text or "").strip()
+    if raw.lower() in {"-", "—", "нет", "убрать", "сбросить"}:
+        return "clear", None
+    for fmt in ("%d.%m.%Y %H:%M", "%d.%m.%Y"):
+        try:
+            parsed = datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+        if fmt == "%d.%m.%Y":
+            parsed = parsed.replace(hour=23, minute=59)
+        local = parsed.replace(tzinfo=tz)
+        return "ok", local.astimezone(timezone.utc).replace(tzinfo=None)
+    return "invalid", None
+
+
+def _due_reminder_threshold(remaining: timedelta) -> str | None:
+    """Какой порог автонапоминания применить при оставшемся времени."""
+    seconds = remaining.total_seconds()
+    if seconds <= 0:
+        return None
+    if remaining <= timedelta(hours=1):
+        return "1h"
+    if remaining <= timedelta(hours=24):
+        return "24h"
+    return None
+
+
+def _format_remaining(remaining: timedelta) -> str:
+    total = max(0, int(remaining.total_seconds()))
+    if total <= 0:
+        return "время вышло"
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    if days:
+        return f"{days} дн. {hours} ч."
+    if hours:
+        return f"{hours} ч. {minutes} мин."
+    return f"{max(1, minutes)} мин."
+
+
 def _participant_line(index: int, info: dict, participant: dict, name_limit: int = 32) -> str:
     line = f"{index}. " + _person_html(
         participant.get("username"),
@@ -182,6 +248,7 @@ def render_game_card(
     bot_username: str | None = None,
     *,
     actions: bool = True,
+    timezone_name: str = "Europe/Moscow",
 ) -> tuple[str, InlineKeyboardMarkup | None]:
     """Карточка игры: текст + кнопки в зависимости от роли и статуса."""
     code = str(info.get("id") or "")
@@ -192,17 +259,33 @@ def render_game_card(
     wish_count = sum(1 for p in parts if p.get("has_wishlist"))
     sent_count = sum(1 for p in parts if p.get("gift_sent"))
 
+    header_lines = [
+        f"{icon} {status_title}",
+        f"🔑 Код: <code>{escape_html(code)}</code>",
+        f"👥 Участников: {count}",
+        f"💰 Бюджет: {escape_limited(info.get('budget') or 'Без ограничений', MAX_BUDGET_LENGTH)}",
+        f"👑 Создатель: {escape_limited(info.get('creator_name') or info.get('creator_id') or '—', 48)}",
+        f"📅 Создана: {_date_display(info.get('created_at'))}",
+    ]
+    if info.get("wishlist_deadline_at"):
+        header_lines.append(
+            "⏰ Пожелания до: "
+            + escape_limited(
+                _format_local_datetime(info["wishlist_deadline_at"], timezone_name), 24
+            )
+        )
+    if info.get("gift_deadline_at"):
+        header_lines.append(
+            "🎁 Подарки до: "
+            + escape_limited(
+                _format_local_datetime(info["gift_deadline_at"], timezone_name), 24
+            )
+        )
+
     lines = [
         f"<b>🎄 {escape_limited(info.get('name'), MAX_GAME_NAME)}</b>",
         "",
-        "<blockquote>"
-        f"{icon} {status_title}\n"
-        f"🔑 Код: <code>{escape_html(code)}</code>\n"
-        f"👥 Участников: {count}\n"
-        f"💰 Бюджет: {escape_limited(info.get('budget') or 'Без ограничений', MAX_BUDGET_LENGTH)}\n"
-        f"👑 Создатель: {escape_limited(info.get('creator_name') or info.get('creator_id') or '—', 48)}\n"
-        f"📅 Создана: {_date_display(info.get('created_at'))}"
-        "</blockquote>",
+        "<blockquote>" + "\n".join(header_lines) + "</blockquote>",
         "",
         "📝 <b>Пожелания</b>",
         f"{_progress_bar(wish_count, count)}  {wish_count}/{count}",
@@ -263,8 +346,9 @@ def render_game_card(
                     ],
                     [
                         ("✏️ Мои пожелания", f"g:wish:{code}"),
-                        ("🗑 Удалить", f"g:delete:{code}"),
+                        ("⚙️ Настройки", f"g:settings:{code}"),
                     ],
+                    [("🗑 Удалить игру", f"g:delete:{code}")],
                 ]
             elif is_member:
                 rows = [
@@ -301,7 +385,12 @@ def render_game_card(
             ]
             if is_admin:
                 rows.append([("🔔 Напоминания", f"g:remind:{code}")])
-                rows.append([("🏁 Завершить игру", f"g:finish:{code}")])
+                rows.append(
+                    [
+                        ("⚙️ Настройки", f"g:settings:{code}"),
+                        ("🏁 Завершить игру", f"g:finish:{code}"),
+                    ]
+                )
     else:
         note = "Игра завершена. Спасибо всем за участие! 🎄"
 
@@ -396,6 +485,28 @@ def _dm_failure_reason(exc: Exception) -> str:
     return "временная ошибка отправки"
 
 
+async def _deliver_dm(bot: Bot, chat_id: int, text: str, markup=None) -> str | None:
+    """Личное сообщение с одним повтором при TelegramRetryAfter.
+
+    Возвращает None при успехе или короткую причину ошибки (без деталей
+    исключений, чтобы не показывать их пользователю).
+    """
+    for attempt in range(2):
+        try:
+            await bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+            return None
+        except TelegramRetryAfter as exc:
+            if attempt == 0:
+                await asyncio.sleep(min(exc.retry_after, 30))
+                continue
+            logger.warning("DM rate limited: chat=%s", chat_id)
+            return _dm_failure_reason(exc)
+        except Exception as exc:
+            logger.warning("DM failed: chat=%s error=%s", chat_id, type(exc).__name__)
+            return _dm_failure_reason(exc)
+    return "временная ошибка отправки"
+
+
 def _bot_commands() -> list[BotCommand]:
     return [
         BotCommand(command="start", description="Открыть меню"),
@@ -421,6 +532,7 @@ def _bot_commands() -> list[BotCommand]:
 def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
     bot_username = settings.bot_username
     private_link = f"https://t.me/{bot_username}"
+    local_tz = ZoneInfo(settings.timezone_name)
 
     def private_only_text() -> str:
         return msg.PRIVATE_ONLY.format(
@@ -443,27 +555,7 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
             logger.exception("Could not send replacement message")
 
     async def _send_dm(chat_id: int, text: str, markup=None) -> str | None:
-        """Отправляет личное сообщение с одним повтором при TelegramRetryAfter.
-
-        Возвращает None при успехе или короткую причину ошибки (без деталей
-        исключений, чтобы не показывать их пользователю).
-        """
-        for attempt in range(2):
-            try:
-                await bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
-                return None
-            except TelegramRetryAfter as exc:
-                if attempt == 0:
-                    await asyncio.sleep(min(exc.retry_after, 30))
-                    continue
-                logger.warning("DM rate limited: chat=%s", chat_id)
-                return _dm_failure_reason(exc)
-            except Exception as exc:
-                logger.warning(
-                    "DM failed: chat=%s error=%s", chat_id, type(exc).__name__
-                )
-                return _dm_failure_reason(exc)
-        return "временная ошибка отправки"
+        return await _deliver_dm(bot, chat_id, text, markup)
 
     def _format_failure_lines(failures) -> str:
         lines = []
@@ -908,7 +1000,10 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
             await target.answer(result)
             return
         fresh = GameManager.get_game_info(code) or info
-        card_text, markup = render_game_card(fresh, uid, bot_username, actions=True)
+        card_text, markup = render_game_card(
+            fresh, uid, bot_username, actions=True,
+            timezone_name=settings.timezone_name,
+        )
         await _edit_or_send(target, card_text, markup)
 
         # Организатор не видит чужое сообщение-карточку, поэтому присылаем ему уведомление.
@@ -934,6 +1029,84 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
                 notice,
                 _kb([[("📋 Открыть карточку", f"g:card:{code}")]]),
             )
+
+    # ---------------- настройки игры и дедлайны ----------------
+
+    def _deadline_display(value, now_utc: datetime | None = None) -> str:
+        if value is None:
+            return msg.DEADLINE_EMPTY
+        text = _format_local_datetime(value, settings.timezone_name)
+        if now_utc is not None:
+            try:
+                parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                if parsed <= now_utc:
+                    text += msg.DEADLINE_PASSED_SUFFIX
+            except (TypeError, ValueError):
+                pass
+        return text
+
+    def _settings_view(info: dict) -> tuple[str, InlineKeyboardMarkup | None]:
+        code = info["id"]
+        now_utc = datetime.now(timezone.utc)
+        text = msg.SETTINGS_SCREEN.format(
+            name=escape_limited(info["name"], MAX_GAME_NAME),
+            budget=escape_limited(
+                info.get("budget") or "Без ограничений", MAX_BUDGET_LENGTH
+            ),
+            wish_deadline=_deadline_display(info.get("wishlist_deadline_at"), now_utc),
+            gift_deadline=_deadline_display(info.get("gift_deadline_at"), now_utc),
+        )
+        markup = _kb(
+            [
+                [
+                    ("✏️ Название", f"g:set_name:{code}"),
+                    ("💰 Бюджет", f"g:set_budget:{code}"),
+                ],
+                [("⏰ Дедлайн пожеланий", f"g:set_wish_deadline:{code}")],
+                [("🎁 Дедлайн подарков", f"g:set_gift_deadline:{code}")],
+                [
+                    ("🧹 Убрать дедлайны", f"g:clear_deadlines:{code}"),
+                    ("⬅️ К игре", f"g:card:{code}"),
+                ],
+            ]
+        )
+        return text, markup
+
+    async def _show_settings_prompt(
+        target: Message, state: FSMContext, info: dict, field: str
+    ) -> None:
+        code = info["id"]
+        await state.clear()
+        await state.set_state(EditGameStates.waiting_value)
+        await state.update_data(game_id=code, field=field)
+        if field == "name":
+            text = msg.SETTINGS_NAME_PROMPT.format(
+                name=escape_limited(info["name"], MAX_GAME_NAME)
+            )
+        elif field == "budget":
+            text = msg.SETTINGS_BUDGET_PROMPT.format(
+                budget=escape_limited(
+                    info.get("budget") or "Без ограничений", MAX_BUDGET_LENGTH
+                )
+            )
+        else:
+            title = (
+                msg.DEADLINE_TITLE_WISHLIST
+                if field == "wishlist_deadline"
+                else msg.DEADLINE_TITLE_GIFT
+            )
+            now_local = datetime.now(local_tz)
+            example = (now_local + timedelta(days=1)).strftime("%d.%m.%Y %H:%M")
+            text = msg.DEADLINE_PROMPT.format(
+                title=title,
+                name=escape_limited(info["name"], MAX_GAME_NAME),
+                now=now_local.strftime("%d.%m.%Y %H:%M"),
+                tz=escape_html(settings.timezone_name),
+                example=example,
+            )
+        await target.answer(text, reply_markup=_kb([[("❌ Отмена", "cancel")]]))
 
     # ---------------- команды ----------------
 
@@ -964,11 +1137,17 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
                 await message.answer(
                     msg.JOIN_SUCCESS.format(name=escape_limited(fresh["name"], MAX_GAME_NAME))
                 )
-                text, markup = render_game_card(fresh, uid, bot_username, actions=True)
+                text, markup = render_game_card(
+                    fresh, uid, bot_username, actions=True,
+                    timezone_name=settings.timezone_name,
+                )
                 await message.answer(text, reply_markup=markup)
             else:
                 await message.answer(result)
-                text, markup = render_game_card(info, uid, bot_username, actions=True)
+                text, markup = render_game_card(
+                    info, uid, bot_username, actions=True,
+                    timezone_name=settings.timezone_name,
+                )
                 await message.answer(text, reply_markup=markup)
             return
 
@@ -1035,7 +1214,10 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
             await message.answer(result)
         if message.chat.type == "private":
             fresh = GameManager.get_game_info(code) or info
-            text, markup = render_game_card(fresh, uid, bot_username, actions=True)
+            text, markup = render_game_card(
+                fresh, uid, bot_username, actions=True,
+                timezone_name=settings.timezone_name,
+            )
             await message.answer(text, reply_markup=markup)
 
     @router.message(Command("leave"))
@@ -1099,7 +1281,8 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
             return
         actions = message.chat.type == "private"
         text, markup = render_game_card(
-            info, message.from_user.id, bot_username, actions=actions
+            info, message.from_user.id, bot_username, actions=actions,
+            timezone_name=settings.timezone_name,
         )
         await message.answer(text, reply_markup=markup)
 
@@ -1271,6 +1454,96 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
         else:
             await message.answer(result)
 
+    @router.message(StateFilter(EditGameStates.waiting_value), F.text)
+    async def on_settings_value(message: Message, state: FSMContext) -> None:
+        if message.chat.type != "private":
+            return
+        data = await state.get_data()
+        code = data.get("game_id")
+        field = data.get("field")
+        if not code or field not in {
+            "name", "budget", "wishlist_deadline", "gift_deadline"
+        }:
+            await state.clear()
+            await message.answer(msg.ERROR_GENERIC)
+            return
+
+        info = GameManager.get_game_info(code)
+        if not info:
+            await state.clear()
+            await message.answer(msg.GAME_NOT_FOUND)
+            return
+        if info["creator_id"] != message.from_user.id:
+            await state.clear()
+            await message.answer(msg.SETTINGS_ADMIN_ONLY)
+            return
+        if info["status"] == "finished":
+            await state.clear()
+            await message.answer(msg.ALREADY_FINISHED)
+            return
+
+        text = (message.text or "").strip()
+        uid = message.from_user.id
+        now_local = datetime.now(local_tz)
+        example = (now_local + timedelta(days=1)).strftime("%d.%m.%Y %H:%M")
+        prefix = ""
+
+        if field == "name":
+            ok, result = GameManager.set_game_name(code, uid, text)
+            if not ok:
+                await message.answer(result)
+                return
+            prefix = result
+        elif field == "budget":
+            ok, result = GameManager.set_game_budget(code, uid, text)
+            if not ok:
+                await message.answer(result)
+                return
+            prefix = result
+        else:
+            kind = "wishlist" if field == "wishlist_deadline" else "gift"
+            title = (
+                msg.DEADLINE_TITLE_WISHLIST
+                if kind == "wishlist"
+                else msg.DEADLINE_TITLE_GIFT
+            )
+            action, deadline = _parse_local_deadline(text, local_tz)
+            if action == "invalid":
+                await message.answer(msg.DEADLINE_INVALID.format(example=example))
+                return
+            if action == "clear":
+                ok, result = GameManager.set_deadline(code, uid, kind, None)
+                if not ok:
+                    await message.answer(result)
+                    return
+                prefix = msg.DEADLINE_CLEARED.format(title=title)
+            else:
+                if deadline <= utcnow_naive():
+                    await message.answer(
+                        msg.DEADLINE_PAST.format(
+                            now=now_local.strftime("%d.%m.%Y %H:%M"),
+                            tz=escape_html(settings.timezone_name),
+                        )
+                    )
+                    return
+                ok, result = GameManager.set_deadline(code, uid, kind, deadline)
+                if not ok:
+                    await message.answer(result)
+                    return
+                prefix = msg.DEADLINE_SAVED.format(
+                    title=title,
+                    when=_format_local_datetime(deadline, settings.timezone_name),
+                    tz=escape_html(settings.timezone_name),
+                )
+
+        await state.clear()
+        fresh = GameManager.get_game_info(code)
+        if not fresh:
+            await message.answer(prefix)
+            return
+        view_text, view_markup = _settings_view(fresh)
+        await message.answer(prefix + "\n\n" + view_text, reply_markup=view_markup)
+
     # ---------------- inline-кнопки ----------------
 
     @router.callback_query(F.data)
@@ -1339,7 +1612,10 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
                 if not info:
                     await _edit_or_send(target, msg.GAME_NOT_FOUND, None)
                     return
-                text, markup = render_game_card(info, uid, bot_username, actions=True)
+                text, markup = render_game_card(
+                    info, uid, bot_username, actions=True,
+                    timezone_name=settings.timezone_name,
+                )
                 await _edit_or_send(target, text, markup)
                 return
 
@@ -1358,7 +1634,8 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
                 fresh = GameManager.get_game_info(code)
                 if fresh:
                     text, markup = render_game_card(
-                        fresh, uid, bot_username, actions=True
+                        fresh, uid, bot_username, actions=True,
+                        timezone_name=settings.timezone_name,
                     )
                     await _edit_or_send(target, text, markup)
                 elif ok:
@@ -1387,6 +1664,67 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
                     await target.answer(msg.GAME_NOT_FOUND)
                     return
                 await _show_invite_screen(target, uid, info)
+                return
+
+            if action == "settings":
+                if not info:
+                    await target.answer(msg.GAME_NOT_FOUND)
+                    return
+                if info["creator_id"] != uid:
+                    await target.answer(msg.SETTINGS_ADMIN_ONLY)
+                    return
+                if info["status"] == "finished":
+                    await target.answer(msg.ALREADY_FINISHED)
+                    return
+                text, markup = _settings_view(info)
+                await _edit_or_send(target, text, markup)
+                return
+
+            if action in {
+                "set_name", "set_budget", "set_wish_deadline", "set_gift_deadline"
+            }:
+                if not info:
+                    await target.answer(msg.GAME_NOT_FOUND)
+                    return
+                if info["creator_id"] != uid:
+                    await target.answer(msg.SETTINGS_ADMIN_ONLY)
+                    return
+                if info["status"] == "finished":
+                    await target.answer(msg.ALREADY_FINISHED)
+                    return
+                field = {
+                    "set_name": "name",
+                    "set_budget": "budget",
+                    "set_wish_deadline": "wishlist_deadline",
+                    "set_gift_deadline": "gift_deadline",
+                }[action]
+                await _show_settings_prompt(target, state, info, field)
+                return
+
+            if action == "clear_deadlines":
+                if not info:
+                    await target.answer(msg.GAME_NOT_FOUND)
+                    return
+                if info["creator_id"] != uid:
+                    await target.answer(msg.SETTINGS_ADMIN_ONLY)
+                    return
+                if info["status"] == "finished":
+                    await target.answer(msg.ALREADY_FINISHED)
+                    return
+                if not info.get("wishlist_deadline_at") and not info.get("gift_deadline_at"):
+                    await _edit_or_send(
+                        target,
+                        msg.DEADLINE_NO_DATES_TO_CLEAR,
+                        _kb([[("⬅️ Настройки", f"g:settings:{code}")]]),
+                    )
+                    return
+                ok, result = GameManager.clear_deadlines(code, uid)
+                if not ok:
+                    await target.answer(result)
+                    return
+                fresh = GameManager.get_game_info(code) or info
+                view_text, view_markup = _settings_view(fresh)
+                await _edit_or_send(target, result + "\n\n" + view_text, view_markup)
                 return
 
             if action in ("gift_sent", "gift_unsent"):
@@ -1462,7 +1800,8 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
                     )
                 elif info:
                     text, markup = render_game_card(
-                        info, uid, bot_username, actions=True
+                        info, uid, bot_username, actions=True,
+                        timezone_name=settings.timezone_name,
                     )
                     await _edit_or_send(target, result + "\n\n" + text, markup)
                 else:
@@ -1518,7 +1857,8 @@ def _register_handlers(router: Router, bot: Bot, settings: Settings) -> None:
                     )
                 elif info:
                     text, markup = render_game_card(
-                        info, uid, bot_username, actions=True
+                        info, uid, bot_username, actions=True,
+                        timezone_name=settings.timezone_name,
                     )
                     await _edit_or_send(target, result + "\n\n" + text, markup)
                 else:
@@ -1572,6 +1912,96 @@ def create_dispatcher(bot: Bot, settings: Settings) -> Dispatcher:
         return True
 
     return dp
+
+
+async def _run_deadline_tick(bot: Bot, now: datetime | None = None) -> int:
+    """Один проход планировщика: отправляет назревшие автонапоминания.
+
+    now — UTC naive (для тестов можно передать фиксированное время).
+    Возвращает число успешно доставленных личных сообщений.
+    """
+    now = now or utcnow_naive()
+    delivered_total = 0
+    for game in GameManager.get_games_for_reminders():
+        code = game["id"]
+        name = game["name"]
+        parts = game["participants"]
+        checks = [
+            ("wishlist", game.get("wishlist_deadline_at")),
+            ("gift", game.get("gift_deadline_at")),
+        ]
+        for kind, deadline in checks:
+            if deadline is None:
+                continue
+            # О подарках напоминаем только после жеребьёвки.
+            if kind == "gift" and not game.get("is_started"):
+                continue
+            remaining = deadline - now
+            threshold = _due_reminder_threshold(remaining)
+            if threshold is None:
+                continue
+
+            if kind == "wishlist":
+                recipients = [p for p in parts if not p.get("has_wishlist")]
+            else:
+                recipients = [p for p in parts if not p.get("gift_sent")]
+
+            # Атомарно занимаем напоминание до отправки: после перезапуска или
+            # при повторном тике оно уже не отправится дважды.
+            if not GameManager.claim_deadline_reminder(code, kind, threshold, deadline):
+                continue
+            if not recipients:
+                continue
+
+            if kind == "wishlist":
+                text = msg.AUTO_WISH_REMINDER.format(
+                    name=escape_limited(name, MAX_GAME_NAME),
+                    remaining=_format_remaining(remaining),
+                )
+                markup = _kb([[("✍️ Указать пожелания", f"g:wish:{code}")]])
+            else:
+                text = msg.AUTO_GIFT_REMINDER.format(
+                    name=escape_limited(name, MAX_GAME_NAME),
+                    remaining=_format_remaining(remaining),
+                )
+                markup = _kb(
+                    [
+                        [
+                            ("🎁 Мой получатель", f"g:target:{code}"),
+                            ("✅ Подарок отправлен", f"g:gift_sent:{code}"),
+                        ]
+                    ]
+                )
+
+            delivered = 0
+            for participant in recipients:
+                reason = await _deliver_dm(bot, participant["user_id"], text, markup)
+                if reason is None:
+                    delivered += 1
+            delivered_total += delivered
+            logger.info(
+                "deadline_reminders: game=%s kind=%s threshold=%s delivered=%s total=%s",
+                code,
+                kind,
+                threshold,
+                delivered,
+                len(recipients),
+            )
+    return delivered_total
+
+
+async def _deadline_scheduler(bot: Bot, interval: float = DEADLINE_CHECK_INTERVAL) -> None:
+    logger.info("Deadline scheduler started (interval=%ss)", interval)
+    while True:
+        try:
+            delivered = await _run_deadline_tick(bot)
+            if delivered:
+                logger.info("Deadline reminders delivered: %s", delivered)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Deadline scheduler tick failed")
+        await asyncio.sleep(interval)
 
 
 async def _configure_webhook(bot: Bot, settings: Settings) -> None:
@@ -1655,12 +2085,21 @@ def _worker_thread(settings: Settings, update_queue: queue.Queue) -> None:
     )
     dp = create_dispatcher(bot, settings)
     webhook_task = loop.create_task(_configure_webhook(bot, settings))
+    # В test/staging (auto_set_webhook=False) воркер пассивный: он не ставит
+    # вебхук и не запускает планировщик, чтобы не слать дубли в общий чат/базу.
+    scheduler_task = (
+        loop.create_task(_deadline_scheduler(bot))
+        if settings.auto_set_webhook
+        else None
+    )
     try:
         loop.run_until_complete(_process_updates(bot, dp, update_queue))
     except Exception:
         logger.exception("Worker thread stopped unexpectedly")
     finally:
         webhook_task.cancel()
+        if scheduler_task is not None:
+            scheduler_task.cancel()
         try:
             loop.run_until_complete(dp.storage.close())
         except Exception:

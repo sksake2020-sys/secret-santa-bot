@@ -98,6 +98,19 @@ def test_webhook_host_priority_and_custom_secret():
     assert settings.webhook_secret == "custom_secret-123"
 
 
+def test_bot_timezone_config():
+    base = {
+        "BOT_TOKEN": TOKEN,
+        "BOT_USERNAME": "my_santa_bot",
+        "WEBHOOK_HOST": "https://x.test",
+    }
+    assert load_settings(base).timezone_name == "Europe/Moscow"
+    settings = load_settings({**base, "BOT_TIMEZONE": "Asia/Yekaterinburg"})
+    assert settings.timezone_name == "Asia/Yekaterinburg"
+    with pytest.raises(ConfigError, match="BOT_TIMEZONE"):
+        load_settings({**base, "BOT_TIMEZONE": "Mars/Olympus"})
+
+
 @pytest.mark.parametrize(
     "env, message_part",
     [

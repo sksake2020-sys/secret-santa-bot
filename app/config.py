@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{5,32}$")
 _SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
@@ -23,6 +24,7 @@ class Settings:
     webhook_url: str
     webhook_secret: str
     auto_set_webhook: bool = True
+    timezone_name: str = "Europe/Moscow"
 
 
 def _derive_webhook_secret(bot_token: str) -> str:
@@ -84,10 +86,19 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
     elif override in {"1", "true", "yes", "on"}:
         auto_set_webhook = True
 
+    timezone_name = (env.get("BOT_TIMEZONE") or "Europe/Moscow").strip()
+    try:
+        ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ConfigError(
+            "BOT_TIMEZONE must be a valid IANA time zone, for example Europe/Moscow"
+        ) from exc
+
     return Settings(
         bot_token=bot_token,
         bot_username=bot_username,
         webhook_url=f"{host}/webhook",
         webhook_secret=webhook_secret,
         auto_set_webhook=auto_set_webhook,
+        timezone_name=timezone_name,
     )

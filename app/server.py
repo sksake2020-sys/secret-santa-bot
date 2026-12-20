@@ -13,7 +13,7 @@ from sqlalchemy import text
 from app.config import Settings
 
 logger = logging.getLogger(__name__)
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
 
 

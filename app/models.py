@@ -36,12 +36,19 @@ class Game(Base):
 
     created_at = Column(DateTime, default=datetime.utcnow)
     started_at = Column(DateTime, nullable=True)
+    wishlist_deadline_at = Column(DateTime, nullable=True)
+    gift_deadline_at = Column(DateTime, nullable=True)
 
     gift_price = Column(String(100), nullable=True)
     wishlist = Column(Text, nullable=True)  # не используется, оставлено для совместимости
 
     participants = relationship(
         "Participant",
+        back_populates="game",
+        cascade="all, delete-orphan",
+    )
+    deadline_reminders = relationship(
+        "DeadlineReminder",
         back_populates="game",
         cascade="all, delete-orphan",
     )
@@ -72,3 +79,28 @@ class Participant(Base):
     gift_sent_at = Column(DateTime, nullable=True)
 
     game = relationship("Game", back_populates="participants")
+
+
+class DeadlineReminder(Base):
+    """Отметка об уже отправленном автоматическом напоминании.
+
+    Уникальный ключ (игра, вид, порог, время дедлайна) не даёт отправить одно
+    и то же напоминание дважды, даже после перезапуска или смены дедлайна.
+    """
+
+    __tablename__ = "deadline_reminders"
+    __table_args__ = (
+        UniqueConstraint(
+            "game_id", "kind", "threshold", "deadline_at",
+            name="uq_deadline_reminders_key",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True)
+    game_id = Column(String(50), ForeignKey("games.id"), nullable=False, index=True)
+    kind = Column(String(20), nullable=False)       # wishlist | gift
+    threshold = Column(String(10), nullable=False)  # 24h | 1h
+    deadline_at = Column(DateTime, nullable=False)
+    sent_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    game = relationship("Game", back_populates="deadline_reminders")

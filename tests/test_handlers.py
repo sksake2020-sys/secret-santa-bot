@@ -1,4 +1,6 @@
 import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from aiogram import Bot
@@ -7,7 +9,8 @@ from aiogram.types import Update
 
 from app.config import Settings
 from app.manager import GameManager
-from app.worker import _configure_webhook, create_dispatcher
+from app.utils import utcnow_naive
+from app.worker import _configure_webhook, _run_deadline_tick, create_dispatcher
 
 TOKEN = "123456789:" + "A" * 35
 SETTINGS = Settings(
@@ -645,3 +648,157 @@ async def test_old_buttons_and_unknown_text_do_not_crash(upd, bot):
     before = len(bot.sent)
     await upd.message(1001, "болтовня", chat_id=-100777, chat_type="group")
     assert len(bot.sent) == before
+
+
+async def test_settings_screen_and_editing_name_budget_deadlines(upd, bot):
+    gid = GameManager.create_game(1001, "Alice", "Старое имя", "alice_admin")["id"]
+
+    # Не-организатор не может открыть настройки даже подделав callback.
+    await upd.callback(1002, f"g:settings:{gid}", username="stranger_user")
+    assert "только создателю" in bot.sent[-1]["text"]
+
+    await upd.callback(1001, f"g:settings:{gid}", username="alice_admin")
+    edit = bot.edits[-1]
+    assert "Настройки игры" in edit["text"]
+    assert "Старое имя" in edit["text"]
+    assert "не задан" in edit["text"]
+    settings_callbacks = set(callbacks(edit["reply_markup"]))
+    assert {
+        f"g:set_name:{gid}",
+        f"g:set_budget:{gid}",
+        f"g:set_wish_deadline:{gid}",
+        f"g:set_gift_deadline:{gid}",
+        f"g:clear_deadlines:{gid}",
+        f"g:card:{gid}",
+    } <= settings_callbacks
+
+    # Название: callback открывает ввод, обычный текст сохраняет значение.
+    await upd.callback(1001, f"g:set_name:{gid}", username="alice_admin")
+    assert "Название игры" in bot.sent[-1]["text"]
+    assert callbacks(bot.sent[-1]["reply_markup"]) == ["cancel"]
+    await upd.message(1001, "Новое имя & ёлка")
+    saved = bot.sent[-1]
+    assert "Название обновлено" in saved["text"]
+    assert "Новое имя &amp; ёлка" in saved["text"]
+    assert f"g:set_name:{gid}" in callbacks(saved["reply_markup"])
+    info = GameManager.get_game_info(gid)
+    assert info["name"] == "Новое имя & ёлка"
+
+    # Слишком длинное название не сохраняется, состояние ввода остаётся.
+    await upd.callback(1001, f"g:set_name:{gid}", username="alice_admin")
+    await upd.message(1001, "x" * 101)
+    assert "от 1 до 100" in bot.sent[-1]["text"]
+    assert GameManager.get_game_info(gid)["name"] == "Новое имя & ёлка"
+    await upd.message(1001, "Короткое имя")
+    assert GameManager.get_game_info(gid)["name"] == "Короткое имя"
+
+    # Бюджет.
+    await upd.callback(1001, f"g:set_budget:{gid}", username="alice_admin")
+    assert "Бюджет игры" in bot.sent[-1]["text"]
+    await upd.message(1001, "до 800 ₽")
+    assert "Бюджет обновлён" in bot.sent[-1]["text"]
+    assert GameManager.get_game_info(gid)["budget"] == "до 800 ₽"
+
+    # Дедлайн пожеланий: неверный формат и прошедшая дата не сбрасывают ввод.
+    await upd.callback(1001, f"g:set_wish_deadline:{gid}", username="alice_admin")
+    prompt = bot.sent[-1]["text"]
+    assert "Дедлайн пожеланий" in prompt
+    assert "Europe/Moscow" in prompt
+    await upd.message(1001, "завтра")
+    assert "Не понял дату" in bot.sent[-1]["text"]
+    await upd.message(1001, "01.01.2020 12:00")
+    assert "уже прошла" in bot.sent[-1]["text"]
+
+    msk = ZoneInfo("Europe/Moscow")
+    future_local = datetime.now(msk) + timedelta(days=2)
+    future_text = future_local.strftime("%d.%m.%Y %H:%M")
+    await upd.message(1001, future_text)
+    assert "Дедлайн пожеланий" in bot.sent[-1]["text"]
+    assert future_local.strftime("%d.%m.%Y") in bot.sent[-1]["text"]
+    info = GameManager.get_game_info(gid)
+    assert info["wishlist_deadline_at"] is not None
+    assert datetime.fromisoformat(info["wishlist_deadline_at"]) > utcnow_naive()
+
+    # Дедлайн подарков можно задать только датой — время станет 23:59 по Москве.
+    await upd.callback(1001, f"g:set_gift_deadline:{gid}", username="alice_admin")
+    assert "Дедлайн подарков" in bot.sent[-1]["text"]
+    date_only = (datetime.now(msk) + timedelta(days=3)).strftime("%d.%m.%Y")
+    await upd.message(1001, date_only)
+    assert "Дедлайн подарков" in bot.sent[-1]["text"]
+    gift_deadline = datetime.fromisoformat(GameManager.get_game_info(gid)["gift_deadline_at"])
+    assert (gift_deadline.hour, gift_deadline.minute) == (20, 59)
+
+    # Убираем оба дедлайна кнопкой.
+    await upd.callback(1001, f"g:clear_deadlines:{gid}", username="alice_admin")
+    assert "Дедлайны убраны" in bot.edits[-1]["text"]
+    assert "не задан" in bot.edits[-1]["text"]
+    info = GameManager.get_game_info(gid)
+    assert info["wishlist_deadline_at"] is None and info["gift_deadline_at"] is None
+
+
+async def test_deadline_scheduler_sends_wishlist_reminders_once(upd, bot):
+    base = utcnow_naive().replace(microsecond=0)
+    gid = GameManager.create_game(1001, "Alice", "Игра & ёлка", "alice_admin")["id"]
+    assert GameManager.join_game(gid, 1002, "bob_user", "Bob")[0]
+    assert GameManager.join_game(gid, 1003, "carol_user", "Carol")[0]
+    assert GameManager.set_wishlist(gid, 1001, "Книга")[0]
+    deadline = base + timedelta(hours=23)
+    assert GameManager.set_deadline(gid, 1001, "wishlist", deadline)[0]
+
+    # Осталось 23 часа -> порог 24h. Напоминаем только тем, у кого нет пожеланий.
+    assert await _run_deadline_tick(bot, now=base) == 2
+    reminders = [m for m in bot.sent if "Дедлайн пожеланий" in m["text"]]
+    assert {m["chat_id"] for m in reminders} == {1002, 1003}
+    assert all(f"g:wish:{gid}" in callbacks(m["reply_markup"]) for m in reminders)
+    assert all("Игра &amp; ёлка" in m["text"] for m in reminders)
+    assert all("23 ч." in m["text"] for m in reminders)
+
+    # Повторный тик ничего не дублирует (отметка в deadline_reminders).
+    bot.sent.clear()
+    assert await _run_deadline_tick(bot, now=base) == 0
+    assert bot.sent == []
+
+    # Осталось 30 минут -> порог 1h, снова только двое без пожеланий.
+    assert await _run_deadline_tick(bot, now=deadline - timedelta(minutes=30)) == 2
+    assert len([m for m in bot.sent if "Дедлайн пожеланий" in m["text"]]) == 2
+
+    # После дедлайна напоминаний больше нет.
+    bot.sent.clear()
+    assert await _run_deadline_tick(bot, now=deadline + timedelta(minutes=1)) == 0
+    assert bot.sent == []
+
+
+async def test_deadline_scheduler_gift_reminders_only_after_start():
+    # Отдельный бот без upd-фикстуры: планировщик работает напрямую с API-методами.
+    bot = RecordingBot()
+    base = utcnow_naive().replace(microsecond=0)
+    gid = GameManager.create_game(1001, "Alice", "Подарки", "alice_admin")["id"]
+    assert GameManager.join_game(gid, 1002, "bob_user", "Bob")[0]
+    assert GameManager.join_game(gid, 1003, "carol_user", "Carol")[0]
+    assert GameManager.start_game(gid, 1001)[0]
+    assert GameManager.set_gift_sent(gid, 1001, True)[0]
+    deadline = base + timedelta(hours=23)
+    assert GameManager.set_deadline(gid, 1001, "gift", deadline)[0]
+
+    # Напоминаем только тем, кто ещё не отметил отправку подарка.
+    assert await _run_deadline_tick(bot, now=base) == 2
+    reminders = [m for m in bot.sent if "Дедлайн подарков" in m["text"]]
+    assert {m["chat_id"] for m in reminders} == {1002, 1003}
+    for message in reminders:
+        cbs = callbacks(message["reply_markup"])
+        assert f"g:target:{gid}" in cbs
+        assert f"g:gift_sent:{gid}" in cbs
+    bot.sent.clear()
+    assert await _run_deadline_tick(bot, now=base) == 0
+    assert bot.sent == []
+
+    # В игре без жеребьёвки о подарках не напоминаем и не занимаем порог заранее.
+    gid2 = GameManager.create_game(2001, "Bob", "Ещё не началась", "bob_admin")["id"]
+    assert GameManager.join_game(gid2, 2002, "carol_user", "Carol")[0]
+    assert GameManager.set_deadline(gid2, 2001, "gift", deadline)[0]
+    bot.sent.clear()
+    assert await _run_deadline_tick(bot, now=base) == 0
+    assert bot.sent == []
+    assert GameManager.start_game(gid2, 2001)[0]
+    assert await _run_deadline_tick(bot, now=base) == 2
+    assert {m["chat_id"] for m in bot.sent if "Дедлайн подарков" in m["text"]} == {2001, 2002}

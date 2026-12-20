@@ -68,31 +68,43 @@ SessionLocal = sessionmaker(
 Base = declarative_base()
 
 
-def _ensure_schema_upgrades() -> None:
+def _ensure_schema_upgrades(connection=None) -> None:
     """Безопасно добавляет новые nullable-колонки в уже существующую базу.
 
-    create_all() не изменяет существующие таблицы, поэтому для старой базы
-    PostgreSQL колонка participants.gift_sent_at добавляется отдельным
-    идемпотентным ALTER TABLE. Данные и старые колонки не затрагиваются.
+    create_all() не изменяет существующие таблицы, поэтому новые nullable-колонки
+    добавляются отдельным идемпотентным ALTER TABLE. Данные и старые колонки
+    не затрагиваются. На PostgreSQL используется IF NOT EXISTS, чтобы
+    одновременный старт production и test не вызвал ошибку.
     """
-    inspector = inspect(engine)
-    if "participants" not in inspector.get_table_names():
-        return
-    columns = {column["name"] for column in inspector.get_columns("participants")}
-    if "gift_sent_at" not in columns:
-        # На PostgreSQL используем IF NOT EXISTS: production и test могли стартовать
-        # одновременно и оба увидеть старую схему. SQLite такого синтаксиса для
-        # ADD COLUMN не поддерживает, но там миграцию выполняет один процесс.
-        if_not_exists = "IF NOT EXISTS " if engine.dialect.name == "postgresql" else ""
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "ALTER TABLE participants ADD COLUMN "
-                    + if_not_exists
-                    + "gift_sent_at TIMESTAMP NULL"
-                )
+    inspector = inspect(connection if connection is not None else engine)
+    table_names = set(inspector.get_table_names())
+    upgrades = {
+        "participants": {"gift_sent_at": "TIMESTAMP NULL"},
+        "games": {
+            "wishlist_deadline_at": "TIMESTAMP NULL",
+            "gift_deadline_at": "TIMESTAMP NULL",
+        },
+    }
+    is_postgres = engine.dialect.name == "postgresql"
+    for table, wanted in upgrades.items():
+        if table not in table_names:
+            continue
+        existing = {column["name"] for column in inspector.get_columns(table)}
+        for column, sql_type in wanted.items():
+            if column in existing:
+                continue
+            if_not_exists = "IF NOT EXISTS " if is_postgres else ""
+            alter_sql = (
+                f"ALTER TABLE {table} ADD COLUMN "
+                + if_not_exists
+                + f"{column} {sql_type}"
             )
-        logger.info("Schema upgrade applied: participants.gift_sent_at")
+            if connection is not None:
+                connection.execute(text(alter_sql))
+            else:
+                with engine.begin() as own_connection:
+                    own_connection.execute(text(alter_sql))
+            logger.info("Schema upgrade applied: %s.%s", table, column)
 
 
 def init_db() -> None:
@@ -100,8 +112,16 @@ def init_db() -> None:
     from app import models  # noqa: F401  (регистрирует модели в Base.metadata)
 
     try:
-        Base.metadata.create_all(bind=engine)
-        _ensure_schema_upgrades()
+        if engine.dialect.name == "postgresql":
+            # Один процесс за раз: production и test (или несколько реплик)
+            # могут стартовать одновременно и создавать одну и ту же таблицу.
+            with engine.begin() as connection:
+                connection.execute(text("SELECT pg_advisory_xact_lock(731045921)"))
+                Base.metadata.create_all(bind=connection)
+                _ensure_schema_upgrades(connection)
+        else:
+            Base.metadata.create_all(bind=engine)
+            _ensure_schema_upgrades()
         logger.info("Database tables created/checked successfully")
     except Exception as exc:  # pragma: no cover - зависит от инфраструктуры
         logger.exception("Error creating database tables: %s", exc)

@@ -1,8 +1,10 @@
 import pytest
+from datetime import datetime, timedelta
 
 from app.database import SessionLocal
 from app.manager import GameManager, MAX_WISHLIST_LENGTH
-from app.models import Participant
+from app.models import DeadlineReminder, Participant
+from app.utils import utcnow_naive
 
 
 def make_game(creator=1001, name="Новый год", budget=None, join=()):
@@ -271,4 +273,95 @@ def test_gift_status_can_be_marked_only_in_active_game():
 
     assert GameManager.finish_game(gid, 1001)[0]
     ok, res = GameManager.set_gift_sent(gid, 1001, True)
+    assert not ok and "завершена" in res
+
+
+def test_game_name_and_budget_can_be_edited_by_admin_while_active():
+    gid = make_game(join=[1002])
+
+    ok, res = GameManager.set_game_name(gid, 1002, "Захват")
+    assert not ok and "создатель" in res
+    ok, res = GameManager.set_game_budget(gid, 1002, "1000 ₽")
+    assert not ok and "создатель" in res
+
+    ok, res = GameManager.set_game_name(gid, 1001, "Новогодний обмен 2027")
+    assert ok, res
+    assert GameManager.get_game_info(gid)["name"] == "Новогодний обмен 2027"
+    assert not GameManager.set_game_name(gid, 1001, "x" * 101)[0]
+    assert not GameManager.set_game_name(gid, 1001, "   ")[0]
+
+    ok, res = GameManager.set_game_budget(gid, 1001, "до 700 ₽")
+    assert ok, res
+    assert GameManager.get_game_info(gid)["budget"] == "до 700 ₽"
+    assert GameManager.set_game_budget(gid, 1001, "-")[0]
+    assert GameManager.get_game_info(gid)["budget"] == "Без ограничений"
+    assert not GameManager.set_game_budget(gid, 1001, "x" * 101)[0]
+
+    # Название можно поправить и после жеребьёвки, пока игра не завершена.
+    assert GameManager.start_game(gid, 1001)[0]
+    assert GameManager.set_game_name(gid, 1001, "Финальное название")[0]
+    assert GameManager.finish_game(gid, 1001)[0]
+    ok, res = GameManager.set_game_name(gid, 1001, "Поздно")
+    assert not ok and "завершена" in res
+    assert not GameManager.set_game_budget(gid, 1001, "100 ₽")[0]
+
+
+def test_deadline_settings_claim_dedupe_and_cascade_delete():
+    gid = make_game(join=[1002, 1003])
+    future = utcnow_naive() + timedelta(hours=23)
+
+    ok, res = GameManager.set_deadline(gid, 1002, "wishlist", future)
+    assert not ok and "создатель" in res
+    assert GameManager.set_deadline(gid, 1001, "wishlist", future)[0]
+    assert GameManager.set_deadline(gid, 1001, "gift", future)[0]
+    with pytest.raises(ValueError):
+        GameManager.set_deadline(gid, 1001, "other", future)
+
+    info = GameManager.get_game_info(gid)
+    saved_wish = datetime.fromisoformat(info["wishlist_deadline_at"])
+    saved_gift = datetime.fromisoformat(info["gift_deadline_at"])
+    assert abs((saved_wish - future).total_seconds()) < 1
+    assert abs((saved_gift - future).total_seconds()) < 1
+
+    games = GameManager.get_games_for_reminders()
+    target = next(g for g in games if g["id"] == gid)
+    assert target["is_started"] is False
+    assert target["wishlist_deadline_at"] == future
+    assert target["gift_deadline_at"] == future
+    assert {p["user_id"] for p in target["participants"]} == {1001, 1002, 1003}
+    assert all("has_wishlist" in p and "gift_sent" in p for p in target["participants"])
+
+    # Одно и то же напоминание можно «занять» только один раз.
+    assert GameManager.claim_deadline_reminder(gid, "wishlist", "24h", future) is True
+    assert GameManager.claim_deadline_reminder(gid, "wishlist", "24h", future) is False
+    assert GameManager.claim_deadline_reminder(gid, "wishlist", "1h", future) is True
+
+    # Смена дедлайна сбрасывает старые отметки этого вида.
+    later = future + timedelta(days=1)
+    assert GameManager.set_deadline(gid, 1001, "wishlist", later)[0]
+    assert GameManager.claim_deadline_reminder(gid, "wishlist", "24h", future) is True
+    assert GameManager.claim_deadline_reminder(gid, "wishlist", "24h", later) is True
+    assert GameManager.claim_deadline_reminder(gid, "wishlist", "24h", later) is False
+
+    ok, res = GameManager.clear_deadlines(gid, 1001)
+    assert ok, res
+    info = GameManager.get_game_info(gid)
+    assert info["wishlist_deadline_at"] is None and info["gift_deadline_at"] is None
+    assert all(g["id"] != gid for g in GameManager.get_games_for_reminders())
+
+    # Удаление игры каскадно удаляет отметки напоминаний.
+    assert GameManager.set_deadline(gid, 1001, "wishlist", later)[0]
+    assert GameManager.claim_deadline_reminder(gid, "wishlist", "24h", later) is True
+    assert GameManager.delete_game(gid, 1001)[0]
+    db = SessionLocal()
+    try:
+        assert db.query(DeadlineReminder).filter(DeadlineReminder.game_id == gid).count() == 0
+    finally:
+        db.close()
+
+    # Нельзя менять дедлайн завершённой игры.
+    gid2 = make_game(join=[1002])
+    assert GameManager.start_game(gid2, 1001)[0]
+    assert GameManager.finish_game(gid2, 1001)[0]
+    ok, res = GameManager.set_deadline(gid2, 1001, "gift", future)
     assert not ok and "завершена" in res
