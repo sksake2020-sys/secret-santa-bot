@@ -463,6 +463,17 @@ def start_worker(bot_token: str, bot_username: str):
 
         # -------------------- Callback-кнопки меню --------------------
 
+        def _make_fake_msg(cq, date_int, text):
+            # В aiogram 2 поле называется "from", поэтому from_user= в конструкторе игнорируется
+            m = types.Message(
+                message_id=cq.message.message_id,
+                date=date_int,
+                chat=cq.message.chat,
+                text=text,
+            )
+            m.from_user = cq.from_user
+            return m
+
         @dp.callback_query_handler(lambda c: c.data and c.data.startswith("menu_"))
         async def menu_callbacks(callback_query: types.CallbackQuery):
             data = callback_query.data
@@ -478,63 +489,27 @@ def start_worker(bot_token: str, bot_username: str):
                 await bot.send_message(chat_id, MESSAGES["newgame_prompt"])
 
             elif data == "menu_mytargets":
-                fake_msg = types.Message(
-                    message_id=callback_query.message.message_id,
-                    date=msg_date_int,
-                    chat=callback_query.message.chat,
-                    from_user=callback_query.from_user,
-                    text="/mytargets"
-                )
+                fake_msg = _make_fake_msg(callback_query, msg_date_int, "/mytargets")
                 await cmd_mytargets(fake_msg)
 
             elif data == "menu_mygames":
-                fake_msg = types.Message(
-                    message_id=callback_query.message.message_id,
-                    date=msg_date_int,
-                    chat=callback_query.message.chat,
-                    from_user=callback_query.from_user,
-                    text="/mygames"
-                )
+                fake_msg = _make_fake_msg(callback_query, msg_date_int, "/mygames")
                 await cmd_mygames(fake_msg)
 
             elif data == "menu_players":
-                fake_msg = types.Message(
-                    message_id=callback_query.message.message_id,
-                    date=msg_date_int,
-                    chat=callback_query.message.chat,
-                    from_user=callback_query.from_user,
-                    text="/players"
-                )
+                fake_msg = _make_fake_msg(callback_query, msg_date_int, "/players")
                 await cmd_players(fake_msg)
 
             elif data == "menu_status":
-                fake_msg = types.Message(
-                    message_id=callback_query.message.message_id,
-                    date=msg_date_int,
-                    chat=callback_query.message.chat,
-                    from_user=callback_query.from_user,
-                    text="/status"
-                )
+                fake_msg = _make_fake_msg(callback_query, msg_date_int, "/status")
                 await cmd_status(fake_msg)
 
             elif data == "menu_startgame":
-                fake_msg = types.Message(
-                    message_id=callback_query.message.message_id,
-                    date=msg_date_int,
-                    chat=callback_query.message.chat,
-                    from_user=callback_query.from_user,
-                    text="/startgame"
-                )
+                fake_msg = _make_fake_msg(callback_query, msg_date_int, "/startgame")
                 await cmd_startgame(fake_msg)
 
             elif data == "menu_finishgame":
-                fake_msg = types.Message(
-                    message_id=callback_query.message.message_id,
-                    date=msg_date_int,
-                    chat=callback_query.message.chat,
-                    from_user=callback_query.from_user,
-                    text="/finishgame"
-                )
+                fake_msg = _make_fake_msg(callback_query, msg_date_int, "/finishgame")
                 await cmd_finishgame(fake_msg)
 
             await bot.answer_callback_query(callback_query.id)
